@@ -63,6 +63,14 @@ if grep -q "^SESSION_DOMAIN=" .env 2>/dev/null; then
   echo "  Set SESSION_DOMAIN=${SESSION_DOMAIN}"
 fi
 
+# Set CACHE_PREFIX per worktree: a copied prefix shares the main site's cache
+# keys, so the main site then serves pages cached with this worktree's host.
+if grep -q "^CACHE_PREFIX=" .env 2>/dev/null; then
+  CACHE_PREFIX="${SESSION_DOMAIN//[^a-zA-Z0-9]/_}_cache_"
+  sed_inplace "s|^CACHE_PREFIX=.*|CACHE_PREFIX=${CACHE_PREFIX}|" .env
+  echo "  Set CACHE_PREFIX=${CACHE_PREFIX}"
+fi
+
 # Set DB_DATABASE only if database management is enabled
 if [[ "$DB_CREATE" == "true" ]]; then
   if grep -q "^DB_DATABASE=" .env 2>/dev/null; then
