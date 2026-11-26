@@ -5185,8 +5185,16 @@ cmd_add() {
     git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2
   else
     created_from_base=true
-    info "Creating NEW branch ${C_MAGENTA}$branch${C_RESET} from ${C_DIM}$base${C_RESET}"
-    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$base" >&2
+    # The fetch moves origin/<base> but never a local <base>, so a local base that is only behind starts from origin's.
+    local start_point="$base"
+    if [[ "$base" != origin/* ]] \
+      && git --git-dir="$git_dir" show-ref --quiet "refs/heads/$base" \
+      && git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$base" \
+      && git --git-dir="$git_dir" merge-base --is-ancestor "refs/heads/$base" "refs/remotes/origin/$base"; then
+      start_point="origin/$base"
+    fi
+    info "Creating NEW branch ${C_MAGENTA}$branch${C_RESET} from ${C_DIM}$start_point${C_RESET}"
+    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$start_point" >&2
   fi
   # Worktree now exists on disk — register its removal (and any Herd site set up
   # by post-add hooks) so a later failure tears down the partial state.

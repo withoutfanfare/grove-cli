@@ -75,3 +75,20 @@ grove_run() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"Push branch to remote and set up tracking"* ]]
 }
+
+@test "add: a new branch starts from origin's base when the bare repo's local base is only behind" {
+  git -C "$SEED" commit -q --allow-empty -m "landed after the clone"
+  grove_run add testrepo feature/fresh main --dir fresh --force
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$HERD_ROOT/testrepo-worktrees/fresh" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse main)" ]
+}
+
+@test "add: a local base with commits origin lacks is kept" {
+  local bare="$HERD_ROOT/testrepo.git" mine
+  mine="$(git --git-dir="$bare" -c user.email=t@t.t -c user.name=T commit-tree -p main -m "local only" 'main^{tree}')"
+  git --git-dir="$bare" update-ref refs/heads/main "$mine"
+  git -C "$SEED" commit -q --allow-empty -m "landed after the clone"
+  grove_run add testrepo feature/mine main --dir mine --force
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$HERD_ROOT/testrepo-worktrees/mine" rev-parse HEAD)" = "$mine" ]
+}
