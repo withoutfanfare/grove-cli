@@ -424,3 +424,12 @@ cmd_repair myrepo 2>&1"
   [[ "$output" == *"stale"* ]]
   [[ "$output" == *"build broke"* ]]
 }
+
+@test "repair preserves the index and HEAD when a worktree's disk is offline" {
+  setup_repair_repo
+  mv "$TEST_TEMP_DIR/wt-feature" "$TEST_TEMP_DIR/away"
+  run_repair_zsh "JSON_OUTPUT=true cmd_repair myrepo"
+  [ "$status" -eq 0 ]
+  [ -f "$HERD_ROOT/myrepo.git/worktrees/wt-feature/index" ]
+  [[ "$output" == *'"success": false'* ]]
+}

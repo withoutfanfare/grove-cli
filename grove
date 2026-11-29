@@ -9513,6 +9513,10 @@ _repair_repo() {
           [[ "$json_mode" == true ]] || warn "  ${C_YELLOW}$worktree_name${C_RESET}: $issue"
           [[ -n "$branch" ]] && corrupted_worktrees+=("$wt_path|$branch|$issue")
         fi
+      else
+        found=$((found + 1))
+        damaged=$((damaged + 1))
+        [[ "$json_mode" == true ]] || warn "  Missing worktree '$wt_path'. Its registration has been kept."
       fi
       wt_path=""
       branch=""
