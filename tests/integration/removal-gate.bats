@@ -371,3 +371,24 @@ GATE
   [[ "$output" == *database/database.sqlite* ]]
   [ -f "$WT_FIXTURE/database/database.sqlite" ]
 }
+
+@test "bundled removal check detects hidden edits without changing the real index flags" {
+  setup_cmd_rm_harness
+  printf 'original\n' > "$WT_FIXTURE/cfg"
+  git -C "$WT_FIXTURE" add cfg
+  git -C "$WT_FIXTURE" commit -qm config
+  git --git-dir="$GIT_DIR_FIXTURE" update-ref refs/remotes/origin/feature/login "$(git -C "$WT_FIXTURE" rev-parse HEAD)"
+  for flag in skip-worktree assume-unchanged; do
+    git -C "$WT_FIXTURE" update-index "--$flag" cfg
+    run "$GROVE_ROOT/tools/wt-removal-check" "$WT_FIXTURE"
+    [ "$status" -eq 0 ]
+    flags=$(git -C "$WT_FIXTURE" ls-files -v cfg)
+    printf 'changed locally\n' > "$WT_FIXTURE/cfg"
+    run "$GROVE_ROOT/tools/wt-removal-check" "$WT_FIXTURE"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *cfg* ]]
+    [ "$(git -C "$WT_FIXTURE" ls-files -v cfg)" = "$flags" ]
+    printf 'original\n' > "$WT_FIXTURE/cfg"
+    git -C "$WT_FIXTURE" update-index "--no-$flag" cfg
+  done
+}

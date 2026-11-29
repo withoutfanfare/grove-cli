@@ -20,22 +20,23 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 LIMIT = 10
 
 
-def git(directory: str, *args: str):
+def git(directory: str, *args: str, env=None):
     try:
         # Size and modified time only: reading content would download every iCloud-offloaded file.
         out = subprocess.run(["git", "--no-optional-locks", "-c", "core.checkStat=minimal", "-c", "core.trustctime=false",
-                              "-C", directory, *args], capture_output=True, text=True, timeout=20)
+                              "-C", directory, *args], capture_output=True, env=env, timeout=20)
     except (subprocess.SubprocessError, OSError):
         raise RuntimeError("Git query failed: " + " ".join(args))
     if out.returncode != 0:
         raise RuntimeError("Git query failed: " + " ".join(args))
-    return out.stdout
+    return os.fsdecode(out.stdout)
 
 
 def listing(lines, indent="      "):
@@ -60,9 +61,18 @@ def unborn(directory: str) -> bool:
 def uncommitted(directory: str):
     # Explicit flags: user config such as status.showUntrackedFiles=no must not hide work.
     status = git(directory, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
-    if status is None:
-        return None
-    return [line for line in status.splitlines() if line.strip()]
+    changes = status.splitlines()
+    entries = git(directory, "ls-files", "-v", "-z").split("\0")
+    hidden = [entry[2:] for entry in entries if entry and (entry[0] == "S" or entry[0].islower())]
+    if hidden and not unborn(directory):
+        # Compare just the flagged paths using a fresh index. Keep the user's index untouched.
+        with tempfile.TemporaryDirectory() as scratch:
+            env = dict(os.environ, GIT_INDEX_FILE=os.path.join(scratch, "index"))
+            git(directory, "-c", "core.sparseCheckout=false", "read-tree", "HEAD", env=env)
+            for start in range(0, len(hidden), 32):
+                changes.extend(git(directory, "--literal-pathspecs", "diff", "--no-ext-diff",
+                                   "--name-status", "HEAD", "--", *hidden[start:start + 32], env=env).splitlines())
+    return changes
 
 
 def unsaved_commits(directory: str):
