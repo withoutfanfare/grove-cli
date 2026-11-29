@@ -522,8 +522,11 @@ cmd_rm() {
         if [[ -d "$wt_path" ]]; then
           error_exit "IO_ERROR" "cleanup failed, worktree directory still exists at '$wt_path'" 5
         fi
-        # Prune git worktree metadata now that the directory has been removed
-        git --git-dir="$git_dir" worktree prune 2>/dev/null || warn "Failed to prune git worktree metadata"
+        # Finish unregistering only this target if Git retained its entry.
+        if git --git-dir="$git_dir" worktree list --porcelain | grep -Fx "worktree $wt_path" >/dev/null; then
+          git --git-dir="$git_dir" worktree remove --force "$wt_path" ||
+            error_exit "GIT_ERROR" "could not unregister the removed worktree '$wt_path'" 4
+        fi
       else
         error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
       fi
@@ -552,9 +555,6 @@ cmd_rm() {
       warn "Could not delete branch (may not exist locally)"
     fi
   fi
-
-  info "Pruning stale worktrees..."
-  git --git-dir="$git_dir" worktree prune
 
   # Run post-rm hooks
   run_hooks "post-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"

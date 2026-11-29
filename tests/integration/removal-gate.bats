@@ -392,3 +392,16 @@ GATE
     git -C "$WT_FIXTURE" update-index "--no-$flag" cfg
   done
 }
+
+@test "removing one worktree leaves an offline sibling registered and finishes post-rm hooks" {
+  setup_cmd_rm_harness
+  stub_gate 0 "Clear"
+  git --git-dir="$GIT_DIR_FIXTURE" worktree add -q --detach "$TEST_TEMP_DIR/offline" HEAD
+  local registered
+  registered=$(cd "$TEST_TEMP_DIR/offline" && pwd -P)
+  mv "$TEST_TEMP_DIR/offline" "$TEST_TEMP_DIR/offline-away"
+  run_cmd_rm 'JSON_OUTPUT=true'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"HOOK:post-rm"* ]]
+  git --git-dir="$GIT_DIR_FIXTURE" worktree list --porcelain | grep -Fx "worktree $registered"
+}
