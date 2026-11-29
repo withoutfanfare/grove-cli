@@ -101,6 +101,9 @@ grove_run() {
 }
 
 @test "add accepts a template name after the long flag" {
+  grove_run add testrepo feature/quiet main --template --dry-run
+  [ "$status" -ne 0 ]
+  [[ "$stderr" == *"Template name required"* ]]
   grove_run add testrepo feature/quiet main --template local-only --dry-run
   [ "$status" -eq 0 ]
   [[ "$output" == *"Skip the push (GROVE_SKIP_PUSH=true)"* ]]

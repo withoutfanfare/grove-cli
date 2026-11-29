@@ -222,7 +222,7 @@ parse_flags() {
           ;;
         --) ;;
         -q|--quiet|-f|--force|--allow-protected|-i|--interactive|--delete-branch|--drop-db|--no-backup|--path=*|\
-        --dry-run|--check|--all-repos|--recovery|--no-cache|--refresh|--template=*|-t|\
+        --dry-run|--check|--all-repos|--recovery|--no-cache|--refresh|--template=*|--template|-t|\
         --dir|--dir=*|--as|--as=*|-v|--version|-h|--help)
           setup_colors
           die "'$1' after the command is ambiguous (it is also a grove flag). Put the command after '--': grove ${REMAINING_ARGS[1]} … -- <command>"
@@ -258,11 +258,11 @@ parse_flags() {
           die "Template name cannot be empty"
         fi
         ;;
-      -t)
+      -t|--template)
         shift
         if [[ -z "${1:-}" || "$1" == -* ]]; then
           setup_colors
-          die "Template name required after -t flag"
+          die "Template name required after the template flag"
         fi
         GROVE_TEMPLATE="$1"
         ;;
