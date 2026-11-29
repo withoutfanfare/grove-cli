@@ -561,7 +561,12 @@ cmd_prune() {
 
   # Get clean merged-branch names (no '* '/'+ ' markers), excluding protected branches
   # by exact name (is_protected_branch), not a loose substring grep.
-  local merged_raw; merged_raw="$(git --git-dir="$git_dir" branch --merged "$base" --format='%(refname:short)' 2>/dev/null)" || merged_raw=""
+  local base_ref head_ref
+  base_ref="$(git --git-dir="$git_dir" rev-parse --symbolic-full-name --verify "$base")" ||
+    error_exit "GIT_ERROR" "cannot resolve comparison base '$base'" 4
+  head_ref="$(git --git-dir="$git_dir" symbolic-ref -q HEAD)" || head_ref=""
+  local merged_raw; merged_raw="$(git --git-dir="$git_dir" branch --merged "$base" --format='%(refname:short)' 2>/dev/null)" ||
+    error_exit "GIT_ERROR" "cannot list branches merged into '$base'" 4
   local merged="" nl=$'\n'
   local branch_line
   while IFS= read -r branch_line; do
@@ -569,6 +574,7 @@ cmd_prune() {
     branch_line="${branch_line#"${branch_line%%[![:space:]]*}"}"
     branch_line="${branch_line%"${branch_line##*[![:space:]]}"}"
     [[ -n "$branch_line" ]] || continue
+    [[ "refs/heads/$branch_line" == "$base_ref" || "refs/heads/$branch_line" == "$head_ref" ]] && continue
     is_protected_branch "$branch_line" && continue
     # $'\n' stays literal inside "${…:+…}", so join with a newline variable.
     merged+="${merged:+$nl}$branch_line"

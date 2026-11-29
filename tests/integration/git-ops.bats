@@ -401,3 +401,27 @@ assert "Fetch failed" in w["message"], w
 assert d["summary"]["failed"]==1, d
 '
 }
+
+@test "prune excludes the local comparison base and the bare HEAD even if both are unprotected" {
+  git init -qb trunk "$TEST_TEMP_DIR/seed"
+  git -C "$TEST_TEMP_DIR/seed" commit -qm init --allow-empty
+  git clone -q --bare "$TEST_TEMP_DIR/seed" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" branch develop
+  run zsh -c "set -e; source '$GIT_OPS_FNS'
+load_repo_config() { DEFAULT_BASE=refs/heads/develop; }
+is_protected_branch() { return 1; }
+GROVE_TEST_GIT_DIR='$HERD_ROOT/app.git'; JSON_OUTPUT=true; FORCE=false
+cmd_prune app"
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["merged_branches"] == []'
+}
+
+@test "prune reports failure when no comparison base resolves" {
+  git init -qb trunk --bare "$HERD_ROOT/app.git"
+  run zsh -c "set -e; source '$GIT_OPS_FNS'
+load_repo_config() { DEFAULT_BASE=missing; }
+GROVE_TEST_GIT_DIR='$HERD_ROOT/app.git'; FORCE=false; JSON_OUTPUT=true
+cmd_prune app"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *missing* ]]
+}
