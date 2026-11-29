@@ -2459,7 +2459,7 @@ set_worktree_database() {
   _validate_database_name "$db_name" || return 1
   sidecar="$(worktree_database_file "$wt_path")" || return 1
   tmp="$(mktemp "${sidecar}.tmp.XXXXXX")" || return 1
-  if print -r -- "$db_name" > "$tmp" && mv -f "$tmp" "$sidecar"; then
+  if print -r -- "$db_name" >| "$tmp" && mv -f "$tmp" "$sidecar"; then
     return 0
   fi
   rm -f "$tmp"
@@ -4945,7 +4945,7 @@ _update_env_app_url() {
       else
         print -r -- "$line" || return 2
       fi
-    done < "$env_target" > "$tmp" || return 2
+    done < "$env_target" >| "$tmp" || return 2
     [[ "$found" == true ]] || return 1
     mv -f "$tmp" "$env_target" || return 2
   } always {
@@ -10981,7 +10981,7 @@ cmd_alias() {
         # grep returns 1 when no lines match (file now empty) — that is fine.
         # Only overwrite the original when grep did not hit a real error (rc>=2).
         rewrite_status=0
-        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_ALIASES_FILE"
         else
@@ -11006,7 +11006,7 @@ cmd_alias() {
       if grep -q "^${alias_name}=" "$GROVE_ALIASES_FILE" 2>/dev/null; then
         local temp_file; temp_file="$(mktemp)"
         rewrite_status=0
-        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_ALIASES_FILE"
           ok "Alias removed: ${C_YELLOW}$alias_name${C_RESET}"
@@ -11400,7 +11400,7 @@ cmd_group() {
         local temp_file="$(mktemp)"
         # grep rc 1 means no remaining lines (fine); only rc>=2 is a real error.
         rewrite_status=0
-        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_GROUPS_FILE"
         else
@@ -11425,7 +11425,7 @@ cmd_group() {
       if grep -q "^${group_name}=" "$GROVE_GROUPS_FILE" 2>/dev/null; then
         local temp_file; temp_file="$(mktemp)"
         rewrite_status=0
-        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_GROUPS_FILE"
           ok "Group removed: ${C_YELLOW}@$group_name${C_RESET}"

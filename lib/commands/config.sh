@@ -248,7 +248,7 @@ cmd_alias() {
         # grep returns 1 when no lines match (file now empty) — that is fine.
         # Only overwrite the original when grep did not hit a real error (rc>=2).
         rewrite_status=0
-        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_ALIASES_FILE"
         else
@@ -273,7 +273,7 @@ cmd_alias() {
       if grep -q "^${alias_name}=" "$GROVE_ALIASES_FILE" 2>/dev/null; then
         local temp_file; temp_file="$(mktemp)"
         rewrite_status=0
-        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_ALIASES_FILE"
           ok "Alias removed: ${C_YELLOW}$alias_name${C_RESET}"
@@ -667,7 +667,7 @@ cmd_group() {
         local temp_file="$(mktemp)"
         # grep rc 1 means no remaining lines (fine); only rc>=2 is a real error.
         rewrite_status=0
-        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_GROUPS_FILE"
         else
@@ -692,7 +692,7 @@ cmd_group() {
       if grep -q "^${group_name}=" "$GROVE_GROUPS_FILE" 2>/dev/null; then
         local temp_file; temp_file="$(mktemp)"
         rewrite_status=0
-        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_GROUPS_FILE"
           ok "Group removed: ${C_YELLOW}@$group_name${C_RESET}"

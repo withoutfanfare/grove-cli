@@ -101,7 +101,7 @@ set_worktree_database() {
   _validate_database_name "$db_name" || return 1
   sidecar="$(worktree_database_file "$wt_path")" || return 1
   tmp="$(mktemp "${sidecar}.tmp.XXXXXX")" || return 1
-  if print -r -- "$db_name" > "$tmp" && mv -f "$tmp" "$sidecar"; then
+  if print -r -- "$db_name" >| "$tmp" && mv -f "$tmp" "$sidecar"; then
     return 0
   fi
   rm -f "$tmp"

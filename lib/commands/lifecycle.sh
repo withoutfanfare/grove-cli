@@ -25,7 +25,7 @@ _update_env_app_url() {
       else
         print -r -- "$line" || return 2
       fi
-    done < "$env_target" > "$tmp" || return 2
+    done < "$env_target" >| "$tmp" || return 2
     [[ "$found" == true ]] || return 1
     mv -f "$tmp" "$env_target" || return 2
   } always {
