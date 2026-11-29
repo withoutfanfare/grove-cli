@@ -1352,7 +1352,7 @@ resolve_recent_shortcut() {
   while IFS= read -r line; do
     if [[ -z "$line" ]]; then
       if [[ -n "$wt_path" && -n "$branch" && "$wt_path" != *.git && -d "$wt_path" ]]; then
-        mtime="$(file_mtime "$wt_path" || echo 0)"
+        mtime="$(worktree_activity_time "$wt_path" || echo 0)"
         entries+=("$mtime|$branch")
       fi
       wt_path=""
@@ -1365,7 +1365,7 @@ resolve_recent_shortcut() {
 
   # Handle last entry
   if [[ -n "$wt_path" && -n "$branch" && "$wt_path" != *.git && -d "$wt_path" ]]; then
-    mtime="$(file_mtime "$wt_path" || echo 0)"
+    mtime="$(worktree_activity_time "$wt_path" || echo 0)"
     entries+=("$mtime|$branch")
   fi
 
@@ -2217,12 +2217,27 @@ is_branch_merged() {
   fi
 }
 
+# Include nested source edits without walking ignored build or dependency directories.
+worktree_activity_time() {
+  local root="$1" newest file
+  local -a stamp files
+  newest="$(file_mtime "$root")" || return 1
+  zmodload zsh/stat || return 1
+  files=("${(@0)$(git -C "$root" ls-files --cached --others --exclude-standard -z)}") || return 1
+  for file in "${files[@]}"; do
+    [[ -n "$file" ]] || continue
+    zstat -L -A stamp +mtime -- "$root/$file" 2>/dev/null || continue
+    (( stamp[1] > newest )) && newest=$stamp[1]
+  done
+  print -r -- "$newest"
+}
+
 # get_last_accessed_iso — Return filesystem mtime as ISO 8601 timestamp
 get_last_accessed_iso() {
   local wt_path="$1"
   local mtime
 
-  mtime="$(file_mtime "$wt_path")" || mtime=""
+  mtime="$(worktree_activity_time "$wt_path")" || mtime=""
 
   if [[ -z "$mtime" || ! "$mtime" =~ ^[0-9]+$ ]]; then
     print -r -- ""
@@ -10171,7 +10186,7 @@ cmd_info() {
 
   # Timestamps
   local created_at="" accessed_at="" last_commit_at=""
-  accessed_at="$(file_mtime "$wt_path")" || accessed_at=""
+  accessed_at="$(worktree_activity_time "$wt_path")" || accessed_at=""
   last_commit_at="$(git -C "$wt_path" log -1 --format=%ct 2>/dev/null)" || last_commit_at=""
 
   # Health score
@@ -10370,7 +10385,7 @@ cmd_recent() {
       wt_path="${wt_entry%%|*}"
       wt_branch="${wt_entry##*|}"
       [[ -d "$wt_path" ]] || continue
-      atime="$(file_mtime "$wt_path" || echo 0)"
+      atime="$(worktree_activity_time "$wt_path" || echo 0)"
       # Resolve the URL HERE, while this repo's config (GROVE_URL_SUBDOMAIN) is
       # loaded — resolving it later would apply the last repo's subdomain to
       # every entry. Keep URLs outside the delimited records: APP_URL may

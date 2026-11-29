@@ -267,3 +267,17 @@ assert data[0]["url"] == "https://alpha.test/a|b", data
 @test "grove info --json database.exists (requires MySQL) - skipped" {
   skip "Requires a live MySQL server and Herd-provisioned database"
 }
+
+@test "recent uses nested source edits when the worktree folder timestamp is old" {
+  make_repo_worktree "alpha" "feature/x" "alpha-wt"
+  local wt="$HERD_ROOT/alpha-wt"
+  mkdir "$wt/src"
+  printf 'source\n' > "$wt/src/a.txt"
+  git -C "$wt" add src/a.txt
+  git -C "$wt" commit -qm source
+  touch -t 200001010000 "$wt"
+  printf 'updated\n' >> "$wt/src/a.txt"
+  run_grove recent --json
+  [ "$status" -eq 0 ]
+  python3 -c 'import json,os,sys; assert json.loads(sys.argv[1])[0]["accessed_at"] == int(os.stat(sys.argv[2]).st_mtime)' "$output" "$wt/src/a.txt"
+}

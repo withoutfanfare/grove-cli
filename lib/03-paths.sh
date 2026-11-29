@@ -357,7 +357,7 @@ resolve_recent_shortcut() {
   while IFS= read -r line; do
     if [[ -z "$line" ]]; then
       if [[ -n "$wt_path" && -n "$branch" && "$wt_path" != *.git && -d "$wt_path" ]]; then
-        mtime="$(file_mtime "$wt_path" || echo 0)"
+        mtime="$(worktree_activity_time "$wt_path" || echo 0)"
         entries+=("$mtime|$branch")
       fi
       wt_path=""
@@ -370,7 +370,7 @@ resolve_recent_shortcut() {
 
   # Handle last entry
   if [[ -n "$wt_path" && -n "$branch" && "$wt_path" != *.git && -d "$wt_path" ]]; then
-    mtime="$(file_mtime "$wt_path" || echo 0)"
+    mtime="$(worktree_activity_time "$wt_path" || echo 0)"
     entries+=("$mtime|$branch")
   fi
 

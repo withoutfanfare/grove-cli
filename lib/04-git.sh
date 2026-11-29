@@ -685,12 +685,27 @@ is_branch_merged() {
   fi
 }
 
+# Include nested source edits without walking ignored build or dependency directories.
+worktree_activity_time() {
+  local root="$1" newest file
+  local -a stamp files
+  newest="$(file_mtime "$root")" || return 1
+  zmodload zsh/stat || return 1
+  files=("${(@0)$(git -C "$root" ls-files --cached --others --exclude-standard -z)}") || return 1
+  for file in "${files[@]}"; do
+    [[ -n "$file" ]] || continue
+    zstat -L -A stamp +mtime -- "$root/$file" 2>/dev/null || continue
+    (( stamp[1] > newest )) && newest=$stamp[1]
+  done
+  print -r -- "$newest"
+}
+
 # get_last_accessed_iso — Return filesystem mtime as ISO 8601 timestamp
 get_last_accessed_iso() {
   local wt_path="$1"
   local mtime
 
-  mtime="$(file_mtime "$wt_path")" || mtime=""
+  mtime="$(worktree_activity_time "$wt_path")" || mtime=""
 
   if [[ -z "$mtime" || ! "$mtime" =~ ^[0-9]+$ ]]; then
     print -r -- ""
