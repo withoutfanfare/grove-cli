@@ -794,7 +794,7 @@ cmd_diff() {
 
   # Get stats
   local commits; commits="$(git -C "$wt_path" rev-list --count "$base"..HEAD 2>/dev/null)" || commits="?"
-  local files; files="$(git -C "$wt_path" diff --stat "$base"..HEAD 2>/dev/null | tail -1)" || files=""
+  local files; files="$(git -C "$wt_path" diff --stat "$base"...HEAD 2>/dev/null | tail -1)" || files=""
 
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then
@@ -816,11 +816,11 @@ cmd_diff() {
   print -r -- ""
 
   # Show the diff
-  git -C "$wt_path" diff "$base"..HEAD --stat
+  git -C "$wt_path" diff "$base"...HEAD --stat
 
   print -r -- ""
-  dim "  For full diff: git -C \"$wt_path\" diff $base..HEAD"
-  dim "  For patch:     git -C \"$wt_path\" diff $base..HEAD > changes.patch"
+  dim "  For full diff: git -C \"$wt_path\" diff ${base}...HEAD"
+  dim "  For patch:     git -C \"$wt_path\" diff ${base}...HEAD > changes.patch"
   print -r -- ""
 }
 
@@ -872,6 +872,9 @@ cmd_summary() {
 
   local counts; counts="$(get_ahead_behind "$wt_path" "$base")"
   local ahead="${counts%% *}" behind="${counts##* }"
+  if [[ "$JSON_OUTPUT" == true && ( "$ahead" != <-> || "$behind" != <-> ) ]]; then
+    error_exit "GIT_ERROR" "cannot determine commit counts for '$branch' against '$base'" 4
+  fi
 
   local st; st="$(git -C "$wt_path" status --porcelain 2>/dev/null || true)"
   local change_count=0 staged=0 modified=0 untracked=0
@@ -889,8 +892,8 @@ cmd_summary() {
   # so the totals reuse them rather than running rev-list twice more.
   local ahead_total="$ahead" behind_total="$behind"
 
-  local shortstat; shortstat="$(git -C "$wt_path" diff --shortstat --no-color "$base"..HEAD 2>/dev/null || true)"
-  local diffstat; diffstat="$(git -C "$wt_path" diff --stat --no-color "$base"..HEAD 2>/dev/null || true)"
+  local shortstat; shortstat="$(git -C "$wt_path" diff --shortstat --no-color "$base"...HEAD 2>/dev/null || true)"
+  local diffstat; diffstat="$(git -C "$wt_path" diff --stat --no-color "$base"...HEAD 2>/dev/null || true)"
 
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then

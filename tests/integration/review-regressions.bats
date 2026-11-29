@@ -689,3 +689,27 @@ GIT
   [ "$status" -ne 0 ]
   python3 -c 'import json,sys; assert json.loads(sys.argv[1])["success"] is False' "$output"
 }
+
+@test "diff and summary count only changes on the branch since the merge base" {
+  add_worktree feature/diverged diverged
+  local wt="$HERD_ROOT/demo-worktrees/diverged"
+  git --git-dir="$HERD_ROOT/demo.git" worktree add -q "$TEST_TEMP_DIR/base" main
+  printf 'base content\n' > "$TEST_TEMP_DIR/base/base-only"
+  git -C "$TEST_TEMP_DIR/base" add base-only
+  git -C "$TEST_TEMP_DIR/base" commit -qm base
+  printf 'different branch work\n' > "$wt/branch-only"
+  git -C "$wt" add branch-only
+  git -C "$wt" commit -qm branch
+  for cmd in diff summary; do
+    grove_run "$cmd" demo feature/diverged main --json
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'1 file changed'* ]]
+  done
+}
+
+@test "summary returns a structured failure for an unborn worktree" {
+  add_worktree feature/born born
+  git -C "$HERD_ROOT/demo-worktrees/born" symbolic-ref HEAD refs/heads/feature/unborn
+  grove_run summary demo feature/unborn main --json
+  assert_json_error
+}
