@@ -321,3 +321,12 @@ make_bare_with_worktree() {
   [ "$status" -eq 0 ]
   [ ! -d "$wt_path" ]
 }
+
+@test "restructure refuses to move a worktree selected by the live site" {
+  local wt="$HERD_ROOT/app--feature"
+  mkdir -p "$wt" "$HERD_ROOT/app-worktrees"
+  ln -s "$wt" "$HERD_ROOT/app-current"
+  run_zsh "site_name_for() { print feature; }; git() { print 'unexpected git move'; return 99; }; _restructure_migrate_one unused app '$HERD_ROOT/app-worktrees' '$wt' feature"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *app-current* && "$output" != *"unexpected git move"* ]]
+}

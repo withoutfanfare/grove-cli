@@ -947,9 +947,19 @@ _restructure_migrate_one() {
   local new_site_name; new_site_name="$(site_name_for "$repo" "$branch")"
   local new_path="$new_container/$new_site_name"
 
-  if [[ -d "$new_path" ]]; then
+  if [[ -e "$new_path" || -L "$new_path" || -L "$new_container" ]]; then
     warn "Cannot migrate $branch: destination already exists at $new_path"
     return 1
+  fi
+
+  local current_link
+  if current_link="$(worktree_current_link_for "$wt_path")"; then
+    warn "Cannot migrate $branch while '$current_link' selects it. Switch the live site first."
+    return 1
+  fi
+
+  if command -v herd >/dev/null 2>&1; then
+    grove_herd_site available "$new_site_name" "$new_path" || return 1
   fi
 
   info "Migrating: ${C_MAGENTA}$branch${C_RESET}"
