@@ -182,7 +182,7 @@ _core() {
   printf '%s\n' 'DB_PASSWORD="pa\"ss#word" # local credential' > "$cfg"
   _core "_apply() { [[ \"\$1\" == DB_PASSWORD ]] && print -r -- \"VAL=\$2\"; }; _read_config_pairs '$cfg' _apply"
   [ "$status" -eq 0 ]
-  [[ "$output" == *'VAL=pa\"ss#word'* ]]
+  [[ "$output" == *'VAL=pa"ss#word'* ]]
 }
 
 @test "config value with trailing ' # comment' strips only the comment" {
