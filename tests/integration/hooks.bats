@@ -211,14 +211,15 @@ HOOKEOF
 command -v composer >> '$HOOK_LOG'
 command -v grove-path-probe >> '$HOOK_LOG'"
 
-  HOME="$fake_home" PATH="$custom_bin:$GROVE_TEST_BIN:/usr/bin:/bin" run_hooks_isolated "post-add"
+  local caller_path="$custom_bin:$GROVE_TEST_BIN:/usr/bin:/bin"
+  HOME="$fake_home" PATH="$caller_path" run_hooks_isolated "post-add"
   [ "$status" -eq 0 ]
 
   local hook_path composer_path herd_probe_path
   hook_path="$(sed -n '1p' "$HOOK_LOG")"
   composer_path="$(sed -n '2p' "$HOOK_LOG")"
   herd_probe_path="$(sed -n '3p' "$HOOK_LOG")"
-  [[ "$hook_path" == "$custom_bin:/usr/bin:/bin:"* ]]
+  [[ "$hook_path" == "$caller_path:"* ]]
   [[ "$composer_path" == */composer ]]
   [ "$herd_probe_path" = "$herd_bin/grove-path-probe" ]
 }
