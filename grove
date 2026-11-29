@@ -12693,7 +12693,7 @@ bundled_removal_check() { python3 -I - "$@" <<'GROVE_PYTHON_HELPER'
 Three questions, answered from git and the lease file alone; nothing is
 recorded anywhere:
 
-  1. uncommitted changes — staged, modified or untracked files
+  1. uncommitted changes — staged, modified, untracked or ignored files
   2. commits no remote has — or, in a repository with no remote, commits
      that only this branch has
   3. a live agent session — see `wt-lease`
@@ -12745,7 +12745,7 @@ def unborn(directory: str) -> bool:
 
 def uncommitted(directory: str):
     # Explicit flags: user config such as status.showUntrackedFiles=no must not hide work.
-    status = git(directory, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+    status = git(directory, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
     if status is None:
         return None
     return [line for line in status.splitlines() if line.strip()]

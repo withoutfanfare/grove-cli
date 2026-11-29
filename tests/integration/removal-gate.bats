@@ -352,3 +352,22 @@ GATE
   [[ "$output" == *"REMOVAL_BLOCKED"* ]]
   [ -d "$WT_FIXTURE" ]
 }
+
+@test "bundled removal check names ignored files and blocks before removal" {
+  setup_cmd_rm_harness
+  printf 'database/\n.env\n' > "$WT_FIXTURE/.gitignore"
+  git -C "$WT_FIXTURE" add .gitignore
+  git -C "$WT_FIXTURE" commit -qm ignores
+  git --git-dir="$GIT_DIR_FIXTURE" update-ref refs/remotes/origin/feature/login "$(git -C "$WT_FIXTURE" rev-parse HEAD)"
+  mkdir "$WT_FIXTURE/database"
+  printf 'local data\n' > "$WT_FIXTURE/database/database.sqlite"
+  touch "$WT_FIXTURE/.env"
+  run "$GROVE_ROOT/tools/wt-removal-check" "$WT_FIXTURE"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *database/database.sqlite* && "$output" == *.env* ]]
+  ln -s "$GROVE_ROOT/tools/wt-removal-check" "$STUB_BIN/wt-removal-check"
+  run_cmd_rm 'JSON_OUTPUT=true'
+  [ "$status" -eq 6 ]
+  [[ "$output" == *database/database.sqlite* ]]
+  [ -f "$WT_FIXTURE/database/database.sqlite" ]
+}
