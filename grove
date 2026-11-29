@@ -2935,6 +2935,9 @@ run_hooks() {
     for entry in "${(on)hook_entries[@]}"; do
       hook_script="${entry##*$'\t'}"
 
+      case "${hook_script:t}" in
+        *.bak|*.orig|*'~'|*' copy.sh'|*' copy '<->.sh) continue ;;
+      esac
       if [[ ! -x "$hook_script" ]]; then
         dim "  Hook ${hook_script:t} exists but is not executable. Run: chmod +x $hook_script"
         [[ $is_gating -eq 1 ]] && overall_status=1

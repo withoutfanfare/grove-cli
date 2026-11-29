@@ -655,3 +655,15 @@ EOF
   [ "$line1" = "repo-first" ]
   [ "$line2" = "repo-second" ]
 }
+
+@test "hooks: executable backup and Finder copy files are skipped in both hook folders" {
+  for dir in "$GROVE_HOOKS_DIR/post-add.d" "$GROVE_HOOKS_DIR/post-add.d/myapp"; do
+    create_hook "$dir/01-hook.sh" "echo current >> '$HOOK_LOG'"
+    for backup in 01-hook.20261129_101500.bak 01-hook.sh~ 01-hook.orig "01-hook copy.sh" "01-hook copy 2.sh"; do
+      create_hook "$dir/$backup" "echo backup >> '$HOOK_LOG'"
+    done
+  done
+  run_hooks_isolated post-add
+  [ "$status" -eq 0 ]
+  [ "$(cat "$HOOK_LOG")" = "$(printf 'current\ncurrent')" ]
+}
