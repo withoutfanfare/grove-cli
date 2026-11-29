@@ -28,7 +28,7 @@ HERD_CONFIG="${HERD_CONFIG:-$HOME/Library/Application Support/Herd/config}"
 # Parse a config file safely (key=value format)
 # Only sets whitelisted variables
 _load_config_file() {
-  local file="$1"
+  local file="$1" scope="${2:-global}"
   local key value quote char parsed escaped
   [[ -f "$file" ]] || return 0
 
@@ -40,6 +40,13 @@ _load_config_file() {
     # Trim whitespace from key
     key="${key#"${key%%[![:space:]]*}"}"
     key="${key%"${key##*[![:space:]]}"}"
+
+    if [[ "$scope" == repo ]]; then
+      case "$key" in
+        DEFAULT_BASE|PROTECTED_BRANCHES|GROVE_URL_SUBDOMAIN|GROVE_STALE_THRESHOLD) ;;
+        *) continue ;;
+      esac
+    fi
 
     # Preserve # inside quoted values and bare mid-value secrets. A closing
     # quote ends the value before any trailing comment.
@@ -92,6 +99,8 @@ _load_config_file() {
       DB_CREATE) DB_CREATE="$value" ;;
       DB_BACKUP) DB_BACKUP="$value" ;;
       DB_BACKUP_DIR) DB_BACKUP_DIR="$value" ;;
+      GROVE_URL_SUBDOMAIN) GROVE_URL_SUBDOMAIN="$value" ;;
+      GROVE_STALE_THRESHOLD) GROVE_STALE_THRESHOLD="$value" ;;
       DEFAULT_BASE) DEFAULT_BASE="$value" ;;
       PROTECTED_BRANCHES) PROTECTED_BRANCHES="$value" ;;
     esac
@@ -110,16 +119,16 @@ grove_validate_database_name() {
 
 # Load configs in order (later overrides earlier)
 # 1. Global config
-_load_config_file "$HOME/.groverc"
+_load_config_file "${GROVE_CONFIG:-$HOME/.groverc}"
 
 # 2. Project config (needs HERD_ROOT from step 1)
 _load_config_file "$HERD_ROOT/.groveconfig"
 
 # 3. Repo-specific config (uses GROVE_REPO from hook environment)
-if [[ -n "$GROVE_REPO" ]]; then
-  _load_config_file "$HERD_ROOT/${GROVE_REPO}.git/.groveconfig"
+if [[ -n "${GROVE_REPO:-}" ]]; then
+  _load_config_file "$HERD_ROOT/${GROVE_REPO}.git/.groveconfig" repo
 fi
 
 # Export for subprocesses
 export DB_HOST DB_PORT DB_USER DB_PASSWORD DB_CREATE DB_BACKUP DB_BACKUP_DIR
-export HERD_ROOT HERD_CONFIG DEFAULT_BASE PROTECTED_BRANCHES
+export HERD_ROOT HERD_CONFIG DEFAULT_BASE PROTECTED_BRANCHES GROVE_URL_SUBDOMAIN GROVE_STALE_THRESHOLD

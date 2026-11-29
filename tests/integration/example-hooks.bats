@@ -7,6 +7,7 @@ setup() {
   setup_test_environment
   export EXAMPLE_HOOKS="${HOOKS_UNDER_TEST:-$GROVE_ROOT/examples/hooks}"
   export TEST_HOME="$TEST_TEMP_DIR/home"
+  export GROVE_CONFIG="$TEST_HOME/.groverc"
   export HOOK_TEST_DIR="$TEST_TEMP_DIR/hook-test"
   mkdir -p "$TEST_HOME" "$HOOK_TEST_DIR/bin" "$HOOK_TEST_DIR/worktree"
 }
@@ -982,4 +983,31 @@ run_env_sequence() {
   [ "$status" -eq 0 ]
   [ ! -L "$wt/.env" ]
   grep -qx 'APP_KEY=custom' "$wt/.env"
+}
+
+@test "hooks use GROVE_CONFIG and reject database overrides in per-repo config" {
+  mkdir -p "$HERD_ROOT/demo.git"
+  printf 'DB_HOST=global-host\n' > "$TEST_TEMP_DIR/global.conf"
+  printf 'DB_HOST=wrong-host\nDEFAULT_BASE=develop\n' > "$HERD_ROOT/demo.git/.groveconfig"
+  run env HOME="$TEST_HOME" GROVE_CONFIG="$TEST_TEMP_DIR/global.conf" GROVE_REPO=demo bash -c '
+    source "$1/_lib/load-config.sh"
+    printf "%s %s" "$DB_HOST" "$DEFAULT_BASE"
+  ' _ "$EXAMPLE_HOOKS"
+  [ "$status" -eq 0 ]
+  [ "$output" = "global-host develop" ]
+}
+
+@test "example import uses parsed config and keeps credentials off the command line" {
+  mkdir -p "$TEST_HOME/Code/Worktree/myapp/myapp-db"
+  printf 'fixture only' | gzip > "$TEST_HOME/Code/Worktree/myapp/myapp-db/myapp.sql.gz"
+  cat > "$HOOK_TEST_DIR/bin/mysql" <<'STUB'
+#!/bin/sh
+cat >/dev/null
+[ "$MYSQL_PWD" = "fixture value" ] && [ "$*" = "-h localhost -P 3306 -u root myapp_test" ]
+STUB
+  chmod +x "$HOOK_TEST_DIR/bin/mysql"
+  printf 'DB_HOST=localhost\nDB_PASSWORD="fixture value" # comment\n' > "$TEST_TEMP_DIR/global.conf"
+  run env HOME="$TEST_HOME" PATH="$HOOK_TEST_DIR/bin:$PATH" GROVE_CONFIG="$TEST_TEMP_DIR/global.conf" GROVE_REPO=myapp GROVE_DB_NAME=myapp_test bash "$EXAMPLE_HOOKS/post-add.d/myapp/02-import-database.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"imported successfully"* ]]
 }

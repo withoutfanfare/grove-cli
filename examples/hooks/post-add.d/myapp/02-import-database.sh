@@ -20,18 +20,9 @@ if [[ ! -f "$DB_DUMP" ]]; then
   exit 0
 fi
 
-# Load grove config for database settings
-if [[ -f "$HOME/.groverc" ]]; then
-  DB_HOST="${DB_HOST:-$(grep '^DB_HOST=' "$HOME/.groverc" 2>/dev/null | cut -d= -f2-)}"
-  DB_PORT="${DB_PORT:-$(grep '^DB_PORT=' "$HOME/.groverc" 2>/dev/null | cut -d= -f2-)}"
-  DB_USER="${DB_USER:-$(grep '^DB_USER=' "$HOME/.groverc" 2>/dev/null | cut -d= -f2-)}"
-  DB_PASSWORD="${DB_PASSWORD:-$(grep '^DB_PASSWORD=' "$HOME/.groverc" 2>/dev/null | cut -d= -f2-)}"
-fi
-
-DB_HOST="${DB_HOST:-127.0.0.1}"
-DB_PORT="${DB_PORT:-3306}"
-DB_USER="${DB_USER:-root}"
-DB_PASSWORD="${DB_PASSWORD:-}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/../../_lib/load-config.sh" || exit 1
+grove_validate_database_name "$GROVE_DB_NAME" || exit 1
 
 if ! command -v mysql >/dev/null 2>&1; then
   echo "  MySQL client not found - cannot import database"
@@ -40,12 +31,12 @@ fi
 
 # Build mysql command
 mysql_cmd=(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER")
-[[ -n "$DB_PASSWORD" ]] && mysql_cmd+=(-p"$DB_PASSWORD")
+set -o pipefail
 
 echo "  Importing database from $DB_DUMP..."
 
 # Decompress and import
-if gunzip -c "$DB_DUMP" | "${mysql_cmd[@]}" "$GROVE_DB_NAME" 2>/dev/null; then
+if gunzip -c "$DB_DUMP" | MYSQL_PWD="$DB_PASSWORD" "${mysql_cmd[@]}" "$GROVE_DB_NAME" 2>/dev/null; then
   echo "  Database imported successfully"
   exit 0
 else
