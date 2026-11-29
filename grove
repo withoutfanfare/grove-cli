@@ -13326,7 +13326,15 @@ parse_flags() {
     esac
     if (( user_cmd_at > 0 && ${#REMAINING_ARGS[@]} >= user_cmd_at )) && [[ "$1" == -?* ]]; then
       case "$1" in
-        --|--json|--pretty) ;;
+        --json|--pretty)
+          if (( ${#REMAINING_ARGS[@]} > user_cmd_at )); then
+            [[ "$1" == --json ]] && JSON_OUTPUT=true
+            REMAINING_ARGS+=("$1")
+            shift
+            continue
+          fi
+          ;;
+        --) ;;
         -q|--quiet|-f|--force|--allow-protected|-i|--interactive|--delete-branch|--drop-db|--no-backup|--path=*|\
         --dry-run|--check|--all-repos|--recovery|--no-cache|--refresh|--template=*|-t|\
         --dir|--dir=*|--as|--as=*|-v|--version|-h|--help)
@@ -13423,7 +13431,15 @@ parse_flags() {
         done
         break
         ;;
-      -*) setup_colors; die "Unknown flag: $1" ;;
+      -*)
+        local arg
+        for arg in "$@"; do
+          [[ "$arg" == -- ]] && break
+          [[ "$arg" == --json ]] && JSON_OUTPUT=true
+        done
+        setup_colors
+        die "Unknown flag: $1"
+        ;;
       *) REMAINING_ARGS+=("$1") ;;
     esac
     shift

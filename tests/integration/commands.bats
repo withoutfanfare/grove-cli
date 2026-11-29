@@ -97,6 +97,10 @@ run_grove() {
   [ "$status" -ne 0 ]
   [[ "$output" != *"grove version"* ]]
 
+  run_grove exec app main printf '%s|' --json number --pretty
+  [ "$status" -eq 0 ]
+  [ "$output" = "--json|number|--pretty|" ]
+
   # Flags grove does not know pass through; `--` passes grove's own verbatim.
   run_grove exec app main printf '%s|' -la --force-recreate
   [ "$status" -eq 0 ]
@@ -482,4 +486,10 @@ import json, sys
 w = json.load(sys.stdin)['worktrees'][0]
 assert 'behind:6' in w['issues'] and 'changes:1' in w['issues'], w
 "
+}
+
+@test "unknown flags use structured errors when json comes later" {
+  run_grove health --invalid-option --json
+  [ "$status" -ne 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["success"] is False'
 }
