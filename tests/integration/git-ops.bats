@@ -420,11 +420,18 @@ cmd_prune app"
 }
 
 @test "prune reports failure when no comparison base resolves" {
-  git init -qb trunk --bare "$HERD_ROOT/app.git"
+  git init -qb trunk "$TEST_TEMP_DIR/source"
+  git -C "$TEST_TEMP_DIR/source" commit --allow-empty -qm init
+  git clone -q --bare "$TEST_TEMP_DIR/source" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" worktree add -q --detach "$TEST_TEMP_DIR/offline" HEAD
+  local admin
+  admin=$(git -C "$TEST_TEMP_DIR/offline" rev-parse --absolute-git-dir)
+  mv "$TEST_TEMP_DIR/offline" "$TEST_TEMP_DIR/away"
   run zsh -c "set -e; source '$GIT_OPS_FNS'
 load_repo_config() { DEFAULT_BASE=missing; }
 GROVE_TEST_GIT_DIR='$HERD_ROOT/app.git'; FORCE=false; JSON_OUTPUT=true
 cmd_prune app"
   [ "$status" -ne 0 ]
   [[ "$output" == *missing* ]]
+  [ -f "$admin/HEAD" ]
 }

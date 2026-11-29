@@ -6726,19 +6726,6 @@ cmd_prune() {
   local git_dir; git_dir="$(git_dir_for "$repo")"
   ensure_bare_repo "$git_dir"
 
-  # Prune stale worktrees and capture output. Force LC_ALL=C so the verbose output
-  # stays in English — we screen-scrape "Removing" below to count pruned refs, and a
-  # localised git would silently report zero on non-English systems.
-  [[ "$JSON_OUTPUT" != true ]] && info "Pruning stale worktrees..."
-  local prune_output; prune_output="$(LC_ALL=C git --git-dir="$git_dir" worktree prune -v 2>&1)" || true
-  local stale_refs_pruned=0
-  if [[ -n "$prune_output" ]]; then
-    # Count "Removing …" lines in zsh (no print | grep pipeline).
-    local -a prune_lines=("${(@f)prune_output}")
-    stale_refs_pruned=${#${(M)prune_lines:#*Removing*}}
-  fi
-  [[ "$JSON_OUTPUT" != true ]] && [[ -n "$prune_output" ]] && print -r -- "$prune_output"
-
   # Determine the base branch to compare against: the repo's configured base, with
   # sensible fallbacks. Avoids hardcoding origin/staging on main-based repos.
   load_repo_config "$git_dir"
@@ -6761,6 +6748,20 @@ cmd_prune() {
   head_ref="$(git --git-dir="$git_dir" symbolic-ref -q HEAD)" || head_ref=""
   local merged_raw; merged_raw="$(git --git-dir="$git_dir" branch --merged "$base" --format='%(refname:short)' 2>/dev/null)" ||
     error_exit "GIT_ERROR" "cannot list branches merged into '$base'" 4
+
+  # Prune stale worktrees and capture output. Force LC_ALL=C so the verbose output
+  # stays in English — we screen-scrape "Removing" below to count pruned refs, and a
+  # localised git would silently report zero on non-English systems.
+  [[ "$JSON_OUTPUT" != true ]] && info "Pruning stale worktrees..."
+  local prune_output; prune_output="$(LC_ALL=C git --git-dir="$git_dir" worktree prune -v 2>&1)" || true
+  local stale_refs_pruned=0
+  if [[ -n "$prune_output" ]]; then
+    # Count "Removing …" lines in zsh (no print | grep pipeline).
+    local -a prune_lines=("${(@f)prune_output}")
+    stale_refs_pruned=${#${(M)prune_lines:#*Removing*}}
+  fi
+  [[ "$JSON_OUTPUT" != true ]] && [[ -n "$prune_output" ]] && print -r -- "$prune_output"
+
   local merged="" nl=$'\n'
   local branch_line
   while IFS= read -r branch_line; do
