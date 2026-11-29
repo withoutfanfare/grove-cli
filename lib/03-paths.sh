@@ -229,8 +229,21 @@ detect_current_worktree() {
   # Get the worktree root
   local wt_root; wt_root="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
 
+  # Registered checkouts can live outside HERD_ROOT. Compare Git directories
+  # before attempting to infer a repository name from the folder layout.
+  local common registered
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  for registered in "$HERD_ROOT"/*.git(N@); do
+    if [[ "${registered:A}" == "${common:A}" ]]; then
+      DETECTED_REPO="${${registered:t}%.git}"
+      DETECTED_BRANCH="$(git branch --show-current 2>/dev/null)" || return 1
+      [[ -n "$DETECTED_BRANCH" ]]
+      return $?
+    fi
+  done
+
   # Check if the worktree is under HERD_ROOT
-  [[ "$wt_root" == "$HERD_ROOT"/* ]] || return 1
+  [[ "${wt_root:A}" == "${HERD_ROOT:A}"/* ]] || return 1
 
   # Get the folder name and parent
   local folder="${wt_root:t}"
@@ -261,7 +274,7 @@ detect_current_worktree() {
 
   # Get the current branch
   DETECTED_BRANCH="$(git branch --show-current 2>/dev/null)" || return 1
-  [[ -n "$DETECTED_BRANCH" ]] || return 1
+  [[ -n "$DETECTED_BRANCH" || "${1:-}" == --allow-detached ]] || return 1
 
   return 0
 }

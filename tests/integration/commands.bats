@@ -507,3 +507,14 @@ assert 'behind:6' in w['issues'] and 'changes:1' in w['issues'], w
   [ "$status" -eq 0 ]
   printf '%s' "$output" | python3 -c 'import json,sys; assert "feature\"x" in json.load(sys.stdin)["data"]["protected_branches"]'
 }
+
+@test "fetch can identify the repository of a detached worktree" {
+  local seed="$TEST_TEMP_DIR/detached-seed" wt="$HERD_ROOT/app-worktrees/offline"
+  git init -qb main "$seed"
+  git -C "$seed" commit -qm init --allow-empty
+  git clone -q --bare "$seed" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" worktree add -q --detach "$wt" main
+  cd "$wt"
+  run_grove fetch --json
+  [ "$status" -eq 0 ]
+}

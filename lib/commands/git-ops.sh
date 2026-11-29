@@ -22,7 +22,7 @@ cmd_fetch() {
 
   # Auto-detect from the current directory, matching pull/sync — running
   # `grove fetch` inside a worktree should mean "this repo".
-  if [[ -z "$repo" ]] && detect_current_worktree; then
+  if [[ -z "$repo" ]] && detect_current_worktree --allow-detached; then
     repo="$DETECTED_REPO"
     [[ "$JSON_OUTPUT" == true ]] || dim "  Detected: $repo"
   fi
