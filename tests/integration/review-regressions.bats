@@ -670,3 +670,14 @@ GIT
     [[ "$output" == *"without a backup"* ]]
   done
 }
+
+@test "pull counts incoming upstream commits after rebasing local work" {
+  add_tracking_worktree feature/rebase rebase
+  local wt="$HERD_ROOT/demo-worktrees/rebase"
+  printf 'local\n' > "$wt/local"
+  git -C "$wt" add local
+  git -C "$wt" commit -qm local
+  grove_run pull demo feature/rebase --json
+  [ "$status" -eq 0 ]
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["commits_pulled"] == 1 and not d["already_up_to_date"]' "$output"
+}

@@ -138,6 +138,9 @@ _setup_conflict_repo() {
   run --separate-stderr -- zsh -c "source '$GIT_OPS_FNS'; JSON_OUTPUT=true; _pull_all_for_repo 'repo' '$root/repo.git'"
   [ "$status" -eq 0 ]
 
+  [ "$(git -C "$root/wt-feature" symbolic-ref --short HEAD)" = feature ]
+  [ -z "$(git -C "$root/wt-feature" status --porcelain)" ]
+
   # The single line of stdout must be valid JSON (the critical data contract).
   printf '%s\n' "$output" | python3 -c 'import json,sys; json.load(sys.stdin)'
 

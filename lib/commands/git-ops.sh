@@ -46,6 +46,23 @@ cmd_fetch() {
   return 0
 }
 
+# Only unwind a rebase started by this pull. A pre-existing rebase belongs to the user.
+_pull_rebase() {
+  local wt="$1" admin rc
+  shift
+  admin="$(git -C "$wt" rev-parse --absolute-git-dir)" || return 1
+  if [[ -d "$admin/rebase-merge" || -d "$admin/rebase-apply" ]]; then
+    print -r -- "A rebase is already in progress" >&2
+    return 1
+  fi
+  LC_ALL=C git -C "$wt" "$@" && return 0
+  rc=$?
+  if [[ -d "$admin/rebase-merge" || -d "$admin/rebase-apply" ]]; then
+    git -C "$wt" rebase --abort || print -r -- "Could not abort the failed rebase" >&2
+  fi
+  return $rc
+}
+
 # cmd_pull — Pull latest changes for a single worktree with rebase
 cmd_pull() {
   local repo="${1:-}"; local branch="${2:-}"
@@ -83,24 +100,21 @@ cmd_pull() {
   local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" || db_name=""
 
   # Capture pull output and exit code for JSON support
-  local pull_output pull_exit_code=0
+  local pull_output pull_exit_code=0 before_sha=""
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    before_sha="$(git -C "$wt_path" rev-parse --verify HEAD)" || return 4
+  fi
   [[ "$JSON_OUTPUT" != true ]] && info "Pulling latest changes in ${C_MAGENTA}$branch${C_RESET}..."
-  pull_output="$(git -C "$wt_path" pull --rebase 2>&1)" || pull_exit_code=$?
+  pull_output="$(_pull_rebase "$wt_path" pull --rebase 2>&1)" || pull_exit_code=$?
 
   if [[ "$JSON_OUTPUT" == true ]]; then
     local already_up_to_date=false conflicts=false commits_pulled=0
 
-    if [[ "$pull_output" == *"Already up to date"* ]]; then
-      already_up_to_date=true
-    elif (( pull_exit_code != 0 )) && [[ "$pull_output" == *"CONFLICT"* ]]; then
+    if (( pull_exit_code == 0 )); then
+      [[ "$before_sha" == "$(git -C "$wt_path" rev-parse HEAD)" ]] && already_up_to_date=true
+      commits_pulled="$(git -C "$wt_path" rev-list --count "$before_sha..@{upstream}" 2>/dev/null)" || commits_pulled=0
+    elif [[ "$pull_output" == *"CONFLICT"* ]]; then
       conflicts=true
-    fi
-
-    # Extract commit count from "Updating abc123..def456" in pull output
-    if [[ "$pull_output" =~ Updating\ ([a-f0-9]+)\.\.([a-f0-9]+) ]]; then
-      local from_sha="${match[1]}"
-      local to_sha="${match[2]}"
-      commits_pulled="$(git -C "$wt_path" rev-list --count "$from_sha".."$to_sha" 2>/dev/null)" || commits_pulled=0
     fi
 
     local success_bool; [[ $pull_exit_code -eq 0 ]] && success_bool="true" || success_bool="false"
@@ -243,7 +257,7 @@ _pull_all_for_repo() {
         commits_pulled="$(git -C "$wt_path" rev-list --count 'HEAD..@{upstream}' 2>/dev/null)" || commits_pulled=0
         # No upstream argument: rebase then uses the configured upstream with
         # --fork-point, as `git pull --rebase` does.
-        pull_output="$(git -C "$wt_path" rebase 2>&1)" || pull_exit_code=$?
+        pull_output="$(_pull_rebase "$wt_path" rebase 2>&1)" || pull_exit_code=$?
         # Drop rebase's progress redraws (CR and "erase line" escapes).
         pull_output="${pull_output//$'\e'\[K/}"
         pull_output="${pull_output//$'\r'/}"
