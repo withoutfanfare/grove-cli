@@ -205,7 +205,7 @@ cmd_add() {
   if [[ "$base" == origin/* ]]; then
     local remote_branch="${base#origin/}"
     dim "  Fetching latest: $remote_branch"
-    git --git-dir="$git_dir" fetch origin "$remote_branch:refs/remotes/origin/$remote_branch" --force 2>/dev/null || true
+    git --git-dir="$git_dir" fetch origin "${remote_branch}:refs/remotes/origin/$remote_branch" --force 2>/dev/null || true
   fi
 
   # Check if branch exists on remote (using ls-remote for accuracy)
@@ -222,8 +222,8 @@ cmd_add() {
     if [[ "$branch_local" == false ]]; then
       info "Found branch on remote: ${C_MAGENTA}$branch${C_RESET}"
       dim "  Fetching to local..."
-      git --git-dir="$git_dir" fetch origin "$branch:$branch" 2>/dev/null || \
-        git --git-dir="$git_dir" fetch origin "$branch:refs/remotes/origin/$branch" 2>/dev/null || true
+      git --git-dir="$git_dir" fetch origin "${branch}:$branch" 2>/dev/null || \
+        git --git-dir="$git_dir" fetch origin "${branch}:refs/remotes/origin/$branch" 2>/dev/null || true
       # Recheck local
       if git --git-dir="$git_dir" show-ref --quiet "refs/heads/$branch"; then
         branch_local=true
@@ -318,7 +318,7 @@ cmd_add() {
   else
     # New branch - push to remote
     info "Pushing new branch to remote..."
-    if GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git -C "$wt_path" push -u origin "$branch:$branch" 2>/dev/null; then
+    if GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git -C "$wt_path" push -u origin "${branch}:$branch" 2>/dev/null; then
       ok "Remote branch created and tracking set"
     else
       dim "  Push failed (may need to push manually later): git push -u origin $branch"

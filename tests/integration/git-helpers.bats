@@ -211,3 +211,10 @@ run_zsh() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"limit=7 via timeout"* ]]
 }
+
+@test "ensuring the fetch refspec leaves repositories without origin alone" {
+  git -C "$REPO" remote add upstream "$TEST_TEMP_DIR"
+  run_zsh "ensure_fetch_refspec '$REPO/.git'"
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$REPO" remote)" = upstream ]
+}

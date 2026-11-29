@@ -386,6 +386,8 @@ ensure_fetch_refspec() {
   local git_dir="$1"
   local has_wildcard=false
 
+  git --git-dir="$git_dir" remote get-url origin >/dev/null 2>&1 || return 0
+
   # Check if wildcard refspec exists
   while IFS= read -r refspec; do
     if [[ "$refspec" == "+refs/heads/*:refs/remotes/origin/*" ]]; then

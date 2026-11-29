@@ -92,3 +92,10 @@ grove_run() {
   [ "$status" -eq 0 ]
   [ "$(git -C "$HERD_ROOT/testrepo-worktrees/mine" rev-parse HEAD)" = "$mine" ]
 }
+
+@test "add requests the complete origin base refspec" {
+  export GIT_TRACE="$TEST_TEMP_DIR/git-trace"
+  grove_run -t local-only add testrepo feature/base origin/main --force
+  [ "$status" -eq 0 ]
+  grep -F 'fetch origin main:refs/remotes/origin/main' "$GIT_TRACE"
+}
