@@ -35,7 +35,7 @@ slugify_branch() {
   slugify_string "$1"
 }
 
-# site_name_for — Generate an SSL-safe site label for a worktree domain.
+# Previous releases used this label. It is still needed to recognise their folders.
 #
 # The label is used BOTH as the worktree folder name AND as the host label in
 # the Herd URL: [<subdomain>.]<label>.test. It must therefore be short enough
@@ -44,7 +44,7 @@ slugify_branch() {
 # unconfirmed (reportedly ~60, and it is unclear whether ".test" counts), so we
 # default conservatively and keep a safety buffer. The budget subtracts every
 # part of the hostname that is NOT the label.
-site_name_for() {
+legacy_site_name_for() {
   local repo="$1"
   local branch="$2"
 
@@ -100,6 +100,27 @@ site_name_for() {
   print -r -- "${truncated}-${hash_suffix}"
 }
 
+# Hash the original names before slugification, including their boundary.
+worktree_identity_hash() {
+  local digest
+  digest="$(printf '%s\0%s' "$1" "$2" | shasum -a 256)" || return 1
+  [[ "${digest%% *}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  print -r -- "${digest:0:12}"
+}
+
+site_name_for() {
+  local repo="$1" branch="$2" label="${4:-$2}" hash
+  local budget=$(( ${GROVE_MAX_HOSTNAME:-60} - 9 ))
+  [[ -z "${GROVE_URL_SUBDOMAIN:-}" ]] || (( budget -= ${#GROVE_URL_SUBDOMAIN} + 1 ))
+  budget="${3:-$budget}"
+  (( budget >= 14 )) || { print -u2 -- "Hostname budget is too small for a unique site label"; return 1; }
+  (( budget > 63 )) && budget=63
+  hash="$(worktree_identity_hash "$repo" "$branch")" || return 1
+  slugify_string "$repo-$label"
+  local prefix="${REPLY:0:$((budget - 13))}"
+  print -r -- "${${prefix%-}:-w}-$hash"
+}
+
 # extract_feature_name — Return last path segment of a branch name
 extract_feature_name() {
   local branch="$1"
@@ -119,25 +140,29 @@ check_branch_directory_match() {
   local actual_branch="$2"
   local repo="$3"
 
-  # Skip bare repo and main worktree (e.g., scooda for staging), and detached
-  # worktrees: they have no branch, so no directory name can "match" one.
-  local folder="${wt_path:t}"
-  if [[ "$folder" != *"--"* || "$actual_branch" == "$GROVE_DETACHED_BRANCH" || -z "$actual_branch" ]]; then
-    print -r -- "skip"
-    return 0
-  fi
-
-  # Extract the slug from directory name (part after repo--)
-  local dir_slug="${folder#*--}"
-
-  # Slugify the actual branch
-  slugify_branch "$actual_branch"
-  local branch_slug="$REPLY"
-
-  if [[ "$dir_slug" != "$branch_slug" ]]; then
-    print -r -- "mismatch|$branch_slug"
+  local folder="${wt_path:t}" parent="${wt_path:h}" expected
+  if [[ -z "$actual_branch" || "$actual_branch" == "${GROVE_DETACHED_BRANCH:-(detached)}" ]]; then
+    print -r -- skip
+  elif [[ "${parent:t}" == "${repo}-worktrees" ]]; then
+    local hash; hash="$(worktree_identity_hash "$repo" "$actual_branch")" || return 1
+    if [[ "$folder" == *-"$hash" || "$folder" == "$(legacy_site_name_for "$repo" "$actual_branch")" ]]; then
+      print -r -- ok
+    else
+      # An explicit move preserves the per-worktree database record and its identity hash.
+      local sidecar
+      if [[ -d "$wt_path" ]] && sidecar="$(worktree_database_file "$wt_path")" &&
+          [[ -f "$sidecar" && ! -L "$sidecar" && "$(<"$sidecar")" == *"__$hash" ]]; then
+        print -r -- ok
+        return 0
+      fi
+      expected="$(site_name_for "$repo" "$actual_branch")" || return 1
+      print -r -- "mismatch|$expected"
+    fi
+  elif [[ "$folder" == "${repo}--"* ]]; then
+    slugify_branch "$actual_branch"
+    [[ "$folder" == "${repo}--$REPLY" ]] && print -r -- ok || print -r -- "mismatch|${repo}--$REPLY"
   else
-    print -r -- "ok"
+    print -r -- skip
   fi
 }
 
@@ -323,7 +348,7 @@ git_dir_for() {
 worktree_path_for() {
   local repo="$1"
   local branch="$2"
-  local site_name; site_name="$(site_name_for "$repo" "$branch")"
+  local site_name; site_name="$(site_name_for "$repo" "$branch" "" "${3:-}")" || return 1
   print -r -- "$HERD_ROOT/${repo}-worktrees/${site_name}"
 }
 
@@ -331,7 +356,7 @@ worktree_path_for() {
 url_for() {
   local repo="$1"
   local branch="$2"
-  local site_name; site_name="$(site_name_for "$repo" "$branch")"
+  local site_name; site_name="$(site_name_for "$repo" "$branch" "" "${3:-}")" || return 1
 
   # Build URL: [subdomain.]site-name.test
   # Site name is the folder name under {repo}-worktrees/

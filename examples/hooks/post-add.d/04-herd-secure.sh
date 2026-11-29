@@ -20,34 +20,21 @@ if ! command -v herd >/dev/null 2>&1; then
   exit 0
 fi
 
-# Get site name from path (last component)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/../_lib/load-config.sh" || exit 1
+source "$SCRIPT_DIR/../_lib/herd-site.sh" || exit 1
+
 site_name="${GROVE_PATH##*/}"
-
-# Extract full domain from GROVE_URL (e.g., https://api.feature-name.test -> api.feature-name.test)
-full_domain="${GROVE_URL#https://}"
-full_domain="${full_domain#http://}"
 base_domain="${site_name}.test"
-
-# Determine if GROVE_URL includes a subdomain prefix
 subdomain_site=""
-if [[ -n "$full_domain" && "$full_domain" != "$base_domain" ]]; then
-  subdomain_site="${full_domain%.test}"
+if [[ -n "${GROVE_URL_SUBDOMAIN:-}" ]]; then
+  subdomain_site="${GROVE_URL_SUBDOMAIN}.${site_name}"
+  full_domain="${subdomain_site}.test"
+  grove_herd_site available "$subdomain_site" "$GROVE_PATH" || exit 1
 fi
-
-# Link the base site (required for worktrees in subdirectories)
-if (cd "$GROVE_PATH" && herd link) >/dev/null 2>&1; then
-  echo "  Linked site: ${site_name}"
-else
-  echo "  ⚠ Could not link site: ${site_name}"
-fi
-
-# If URL has a subdomain prefix, also link the subdomain site
+grove_herd_site claim "$site_name" "$GROVE_PATH" || exit 1
 if [[ -n "$subdomain_site" ]]; then
-  if (cd "$GROVE_PATH" && herd link "$subdomain_site") >/dev/null 2>&1; then
-    echo "  Linked subdomain site: ${subdomain_site}"
-  else
-    echo "  ⚠ Could not link subdomain site: ${subdomain_site}"
-  fi
+  grove_herd_site claim "$subdomain_site" "$GROVE_PATH" || exit 1
 fi
 
 # Secure the base site

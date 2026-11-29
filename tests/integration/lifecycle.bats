@@ -64,6 +64,8 @@ restart_herd_service() { return 0; }
 worktree_url() { url_for "$1" "$2"; }
 run_hooks() { return 0; }
 cleanup_herd_site() { return 0; }
+grove_herd_site() { return 0; }
+
 count_lines() { print -r -- 1; }
 STUB
   cat "$GROVE_ROOT/lib/11-resilience.sh" >> "$LIFE_FNS"

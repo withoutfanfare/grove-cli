@@ -308,11 +308,11 @@ assert row['base_ref'] == 'main' and row['merged'] is True, row
   [ "$status" -eq 0 ]
   OUTPUT="$output" python3 -c 'import json, os; json.loads(os.environ["OUTPUT"])'
   [[ "$stderr" == *"post-add-hook-output"* ]]
-  [[ "$output" == *"\"path\": \"$HERD_ROOT/testrepo-worktrees/pci-auth\""* ]]
-  [[ "$output" == *'"url": "https://pci-auth.test"'* ]]
-  [[ "$output" == *'"database": "testrepo__pci_auth"'* ]]
-  [[ "$output" == *"\"branch\": \"$branch\""* ]]
-  [ "$(git -C "$HERD_ROOT/testrepo-worktrees/pci-auth" branch --show-current)" = "$branch" ]
+  local wt db
+  wt="$(worktree_path_for testrepo "$branch" pci-auth)"
+  db="$(db_name_for testrepo "$branch" "" pci-auth)"
+  OUTPUT="$output" python3 -c 'import json, os, sys; r=json.loads(os.environ["OUTPUT"]); wt, db, branch=sys.argv[1:]; assert r == {"path":wt,"url":"https://"+os.path.basename(wt)+".test","branch":branch,"database":db}' "$wt" "$db" "$branch"
+  [ "$(git -C "$wt" branch --show-current)" = "$branch" ]
 
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \

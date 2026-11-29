@@ -16,6 +16,17 @@ db_name_for() {
     worktree_database_for "$repo" "$branch" "$3"
     return $?
   fi
+  local hash prefix
+  hash="$(worktree_identity_hash "$repo" "$branch")" || return 1
+  slugify_string "$repo"
+  prefix="${REPLY//-/_}"
+  slugify_string "${4:-$branch}"
+  prefix+="__${REPLY//-/_}"
+  print -r -- "${prefix:0:50}__${hash}"
+}
+
+legacy_db_name_for() {
+  local repo="$1" branch="$2"
   # Defence-in-depth: strip backticks so the name can never break out of a
   # `quoted` MySQL identifier even if a caller bypasses upstream validation.
   repo="${repo//\`/}"
@@ -73,7 +84,7 @@ worktree_database_for() {
   local sidecar db_name="" expected
   sidecar="$(worktree_database_file "$wt_path")" || return 1
   if [[ -e "$sidecar" || -L "$sidecar" ]]; then
-    [[ -f "$sidecar" && -r "$sidecar" ]] || return 1
+    [[ ! -L "$sidecar" && -f "$sidecar" && -r "$sidecar" ]] || return 1
     db_name="$(<"$sidecar")"
     _validate_database_name "$db_name" || return 1
     print -r -- "$db_name"
@@ -89,11 +100,11 @@ worktree_database_for() {
     return 0
   fi
 
-  expected="$(worktree_path_for "$repo" "$branch")"
+  expected="$HERD_ROOT/${repo}-worktrees/$(legacy_site_name_for "$repo" "$branch")"
   # Without recorded metadata, a custom folder could be an alias OR a move.
   # Guessing either name could select an unrelated database for backup/drop.
   [[ "${wt_path:A}" == "${expected:A}" ]] || return 1
-  db_name_for "$repo" "$branch"
+  legacy_db_name_for "$repo" "$branch"
 }
 
 set_worktree_database() {
@@ -115,30 +126,38 @@ worktree_database_is_private() {
   local sidecar actual="" other_path other_db entry
   REPLY="database ownership could not be verified for '$wt_path'"
   sidecar="$(worktree_database_file "$wt_path")" || return 1
-  [[ -f "$sidecar" && -r "$sidecar" && "$(<"$sidecar")" == "$db_name" ]] || return 1
+  [[ ! -L "$sidecar" && -f "$sidecar" && -r "$sidecar" && "$(<"$sidecar")" == "$db_name" ]] || return 1
   actual="$(_read_config_pairs "$wt_path/.env" _database_env_pair)" || return 1
   if [[ "$require_env" == true && -z "$actual" ]] || [[ -n "$actual" && "$actual" != "$db_name" ]]; then
     REPLY="the database selected by .env differs from the recorded worktree database '$db_name'"
     return 1
   fi
 
-  local -a siblings=()
-  collect_worktrees "$(git_dir_for "$repo")" siblings
-  for entry in "${siblings[@]}"; do
-    other_path="${entry%%$'\0'*}"
-    [[ "${other_path:A}" != "${wt_path:A}" ]] || continue
-    if [[ ! -d "$other_path" ]]; then
-      REPLY="worktree '$other_path' is registered but its folder is missing, so its database cannot be checked; restore it, or run 'grove prune $repo' if it is gone for good"
-      return 1
-    fi
-    REPLY="cannot read the database selected or recorded by worktree '$other_path'"
-    other_db="$(_read_config_pairs "$other_path/.env" _database_env_pair)" || return 1
-    sidecar="$(worktree_database_file "$other_path")" || return 1
-    [[ ! -e "$sidecar" || -r "$sidecar" ]] || return 1
-    if [[ "$other_db" == "$db_name" ]] || [[ -f "$sidecar" && "$(<"$sidecar")" == "$db_name" ]]; then
-      REPLY="database '$db_name' is also selected by worktree '$other_path'"
-      return 1
-    fi
+  local registry
+  local -a members=()
+  for registry in "$HERD_ROOT"/*.git(N); do
+    REPLY="cannot verify the worktrees registered in '$registry'"
+    collect_worktrees "$registry" members || return 1
+    local other_repo="${${registry:t}%.git}"
+    for entry in "${members[@]}"; do
+      other_path="${entry%%$'\0'*}"
+      [[ "${other_path:A}" != "${wt_path:A}" ]] || continue
+      if [[ ! -d "$other_path" ]]; then
+        REPLY="worktree '$other_path' is registered but its folder is missing, so its database cannot be checked; restore it, or run 'grove prune $other_repo' if it is gone for good"
+        return 1
+      fi
+      REPLY="cannot read the database selected or recorded by worktree '$other_path'"
+      other_db="$(_read_config_pairs "$other_path/.env" _database_env_pair)" || return 1
+      sidecar="$(worktree_database_file "$other_path")" || return 1
+      [[ ! -L "$sidecar" && ( ! -e "$sidecar" || ( -f "$sidecar" && -r "$sidecar" ) ) ]] || return 1
+      if [[ -z "$other_db" && ! -f "$sidecar" ]]; then
+        other_db="$(worktree_database_for "$other_repo" "${entry#*$'\0'}" "$other_path")" || return 1
+      fi
+      if [[ "$other_db" == "$db_name" ]] || [[ -f "$sidecar" && "$(<"$sidecar")" == "$db_name" ]]; then
+        REPLY="database '$db_name' is also selected by worktree '$other_path'"
+        return 1
+      fi
+    done
   done
   REPLY=""
   return 0
@@ -152,6 +171,17 @@ _validate_database_name() {
     warn "Refusing database operation for invalid database name: '$db_name'"
     return 1
   fi
+}
+
+# Only the installed database hook requests a database for a new worktree.
+check_new_database_available() {
+  local repo="$1" db_name="$2" creator="$GROVE_HOOKS_DIR/post-add.d/03-create-database.sh" occupied
+  [[ "$DB_CREATE" == true && "${GROVE_SKIP_DB:-}" != true ]] || return 0
+  [[ -x "$creator" || -x "${creator:h}/$repo/${creator:t}" ]] || return 0
+  _validate_database_name "$db_name" || return 1
+  occupied="$(MYSQL_PWD="${DB_PASSWORD:-}" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -N -B \
+    -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE schema_name='$db_name';" 2>/dev/null)" || return 1
+  [[ "$occupied" == 0 ]]
 }
 
 # create_database — Create a MySQL database (respects DB_CREATE config)
@@ -176,7 +206,7 @@ create_database() {
   info "Creating database ${C_CYAN}$db_name${C_RESET}"
 
   # Use MYSQL_PWD env var instead of -p flag to avoid password exposure in ps
-  if MYSQL_PWD="${DB_PASSWORD:-}" "${mysql_cmd[@]}" -e "CREATE DATABASE IF NOT EXISTS \`$db_name\`;" 2>/dev/null; then
+  if MYSQL_PWD="${DB_PASSWORD:-}" "${mysql_cmd[@]}" -e "CREATE DATABASE \`$db_name\`;" 2>/dev/null; then
     ok "Database created: $db_name"
     return 0
   else
@@ -306,7 +336,8 @@ drop_database() {
 
 # unsecure_site — Remove Herd SSL for a site and clean up nginx/certificate files
 unsecure_site() {
-  local site_name="$1"
+  local site_name="$1" wt_path="$2"
+  grove_herd_site owned "$site_name" "$wt_path" || return 1
 
   if ! command -v herd >/dev/null 2>&1; then
     return 0
@@ -321,12 +352,13 @@ unsecure_site() {
   fi
 
   # Clean up Herd nginx configs and certificates to prevent stale config issues
-  cleanup_herd_site "$site_name"
+  cleanup_herd_site "$site_name" "$wt_path"
 }
 
 # cleanup_herd_site — Remove stale Herd nginx config and certificate files for a site
 cleanup_herd_site() {
-  local site_name="$1"
+  local site_name="$1" wt_path="$2"
+  grove_herd_site owned "$site_name" "$wt_path" || return 1
 
   # Validate BEFORE deriving any path we rm: site_name is interpolated straight
   # into delete targets, so a hostile value (path traversal, slash, dash, empty)
@@ -356,6 +388,7 @@ cleanup_herd_site() {
     fi
   done
 
+  rm -f "$HERD_CONFIG/valet/Sites/$site_name" || return 1
   if [[ "$cleaned" == true ]]; then
     dim "  Cleaned up Herd nginx config and certificates"
   fi

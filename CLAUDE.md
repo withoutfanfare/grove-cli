@@ -157,7 +157,7 @@ Run the full suite — count grows constantly. Focuses on security-critical vali
 
 **Branch slugification:** Branch names like `feature/login-form` become filesystem-safe slugs like `feature-login-form` for directory names.
 
-**Database naming:** `<repo>__<branch_slug>` with MySQL's 64-char limit enforced via hash suffix for long names.
+**Database naming:** new databases use a normalised repository and branch (or alias) prefix and a 12-character hash of the original repository and branch. The complete name fits MySQL’s 64-character limit. Existing identities and the migration plan are described in the README.
 
 **Protected branches:** `staging`, `main`, `master` require `-f` flag to remove (configurable via `PROTECTED_BRANCHES`).
 

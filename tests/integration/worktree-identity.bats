@@ -34,6 +34,37 @@ identity() {
   [ -z "$output" ]
 }
 
+@test "H02 site names distinguish repositories, normalised branches and main branches" {
+  local name
+  name="$(identity site_name_for repo-a feature/x)"
+  [ "$name" != "$(identity site_name_for repo-b feature/x)" ]
+  [ "$name" != "$(identity site_name_for repo-a feature-x)" ]
+  [ "$name" != "$(identity site_name_for repo_a feature/x)" ]
+  [ "$(identity site_name_for repo main)" != "$(identity site_name_for repo staging)" ]
+  [ "$name" = "$(identity site_name_for repo-a feature/x)" ]
+}
+
+@test "H02 cleanup keeps a different site's links, nginx configuration and certificate" {
+  local valet="$HERD_CONFIG/valet"
+  mkdir -p "$TEST_TEMP_DIR/other/develop"
+  ln -s "$TEST_TEMP_DIR/other/develop" "$valet/Sites/develop"
+  touch "$valet/Nginx/develop.test" "$valet/Certificates/develop.test.crt"
+  run env GROVE_PATH="$TEST_TEMP_DIR/missing/develop" GROVE_URL=https://develop.test bash "$GROVE_ROOT/examples/hooks/post-rm.d/01-herd-unsecure.sh"
+  [ -L "$valet/Sites/develop" ]
+  [ -e "$valet/Nginx/develop.test" ]
+  [ -e "$valet/Certificates/develop.test.crt" ]
+  [ ! -e "$TEST_TEMP_DIR/herd-called" ]
+}
+
+@test "M01 database names distinguish repositories and branches with equal slugs" {
+  local db
+  db="$(identity db_name_for my-app feature/x)"
+  [ "$db" != "$(identity db_name_for my_app feature/x)" ]
+  [ "$db" != "$(identity db_name_for my-app feature-x)" ]
+  [[ "$db" =~ ^[a-z0-9_]+$ ]]
+  [ "${#db}" -le 64 ]
+}
+
 @test "H08 register indexes normal and bare repositories, is idempotent and refuses collisions" {
   git init -q -b main "$TEST_TEMP_DIR/normal"
   git -C "$TEST_TEMP_DIR/normal" commit --allow-empty -qm seed
@@ -67,6 +98,47 @@ identity() {
   python3 -c 'import json, sys; r=json.loads(sys.argv[1]); assert not r["success"] and r["repo"] == "partial" and "cloned" in r["message"].lower()' "$output"
 }
 
+@test "M30 current and legacy names match their branch, a switched branch is reported" {
+  local wt="$HERD_ROOT/app-worktrees"
+  [ "$(identity check_branch_directory_match "$wt/feature-login" feature/login app)" = ok ]
+  [ "$(identity check_branch_directory_match "$wt/$(identity site_name_for app feature/login)" feature/login app)" = ok ]
+  [[ "$(identity check_branch_directory_match "$wt/feature-login" other app)" == mismatch\|* ]]
+}
+
+@test "M01 ownership check sees databases selected by a different registered repo" {
+  for repo in first second; do
+    git init -q -b main "$TEST_TEMP_DIR/$repo"
+    git -C "$TEST_TEMP_DIR/$repo" commit --allow-empty -qm seed
+    git clone -q --bare "$TEST_TEMP_DIR/$repo" "$HERD_ROOT/$repo.git"
+    git --git-dir="$HERD_ROOT/$repo.git" worktree add -q "$HERD_ROOT/$repo-worktrees/main" main
+  done
+  local first="$HERD_ROOT/first-worktrees/main" other="$HERD_ROOT/second-worktrees/main"
+  printf 'shared\n' > "$(git -C "$first" rev-parse --git-path grove-database)"
+  printf 'DB_DATABASE=shared\n' > "$other/.env"
+  run zsh -fc '
+    for module in 00-header 01-core 03-paths 04-git 05-database; do source "$GROVE_ROOT/lib/$module.sh"; done
+    worktree_database_is_private first "$1" shared && exit 0
+    print -r -- "$REPLY"; exit 1
+  ' _ "$first"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"also selected"*second-worktrees* ]]
+}
+
+@test "M01 add refuses a database already present before worktree setup runs" {
+  git init -q -b main "$TEST_TEMP_DIR/seed"
+  git -C "$TEST_TEMP_DIR/seed" commit --allow-empty -qm seed
+  git clone -q --bare "$TEST_TEMP_DIR/seed" "$HERD_ROOT/demo.git"
+  mkdir -p "$GROVE_HOOKS_DIR/post-add.d"
+  printf '#!/bin/sh\ntouch "$TEST_TEMP_DIR/creator-ran"\n' > "$GROVE_HOOKS_DIR/post-add.d/03-create-database.sh"
+  printf '#!/bin/sh\nprintf "1\\n"\n' > "$TEST_TEMP_DIR/bin/mysql"
+  chmod +x "$GROVE_HOOKS_DIR/post-add.d/03-create-database.sh" "$TEST_TEMP_DIR/bin/mysql"
+  run --separate-stderr "$GROVE_ROOT/grove" add demo main --json
+  [ "$status" -ne 0 ]
+  [[ "$output" == *DATABASE_IN_USE* ]]
+  [ ! -e "$TEST_TEMP_DIR/creator-ran" ]
+  [ ! -d "$HERD_ROOT/demo-worktrees" ]
+}
+
 @test "L12 clone uses PATH git and honours the caller's SSH command" {
   git init -q -b main "$TEST_TEMP_DIR/seed"
   git -C "$TEST_TEMP_DIR/seed" commit --allow-empty -qm seed
@@ -83,3 +155,26 @@ WRAPPER
   ! grep -Fq '/usr/bin/ssh|' "$TEST_TEMP_DIR/git-calls"
 }
 
+@test "H02 owned dangling relative links are cleaned, unclaimed Herd files are preserved" {
+  local valet="$HERD_CONFIG/valet" wt="$TEST_TEMP_DIR/gone/develop"
+  mkdir -p "${wt%/*}"
+  ln -s ../../../gone/develop "$valet/Sites/develop"
+  touch "$valet/Nginx/develop.test" "$valet/Certificates/develop.test.crt"
+  run env GROVE_PATH="$wt" GROVE_URL=https://develop.test bash "$GROVE_ROOT/examples/hooks/post-rm.d/01-herd-unsecure.sh"
+  [ "$status" -eq 0 ]
+  [ ! -L "$valet/Sites/develop" ]
+  [ ! -e "$valet/Nginx/develop.test" ]
+  [ ! -e "$valet/Certificates/develop.test.crt" ]
+  grep -Fxq 'unsecure develop' "$TEST_TEMP_DIR/herd-called"
+  touch "$valet/Nginx/develop.test"
+  run env GROVE_PATH="$wt" GROVE_URL=https://develop.test bash "$GROVE_ROOT/examples/hooks/post-rm.d/01-herd-unsecure.sh"
+  [ "$status" -ne 0 ]
+  [ -e "$valet/Nginx/develop.test" ]
+}
+
+@test "H02 creation refuses a stale site link even if its path might be reused" {
+  local wt="$TEST_TEMP_DIR/gone/develop"
+  ln -s "$wt" "$HERD_CONFIG/valet/Sites/develop"
+  run bash -c 'source "$GROVE_ROOT/examples/hooks/_lib/herd-site.sh"; grove_herd_site available develop "$1"' _ "$wt"
+  [ "$status" -ne 0 ]
+}

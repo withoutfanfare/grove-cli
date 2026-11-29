@@ -1032,7 +1032,7 @@ slugify_branch() {
   slugify_string "$1"
 }
 
-# site_name_for — Generate an SSL-safe site label for a worktree domain.
+# Previous releases used this label. It is still needed to recognise their folders.
 #
 # The label is used BOTH as the worktree folder name AND as the host label in
 # the Herd URL: [<subdomain>.]<label>.test. It must therefore be short enough
@@ -1041,7 +1041,7 @@ slugify_branch() {
 # unconfirmed (reportedly ~60, and it is unclear whether ".test" counts), so we
 # default conservatively and keep a safety buffer. The budget subtracts every
 # part of the hostname that is NOT the label.
-site_name_for() {
+legacy_site_name_for() {
   local repo="$1"
   local branch="$2"
 
@@ -1097,6 +1097,27 @@ site_name_for() {
   print -r -- "${truncated}-${hash_suffix}"
 }
 
+# Hash the original names before slugification, including their boundary.
+worktree_identity_hash() {
+  local digest
+  digest="$(printf '%s\0%s' "$1" "$2" | shasum -a 256)" || return 1
+  [[ "${digest%% *}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  print -r -- "${digest:0:12}"
+}
+
+site_name_for() {
+  local repo="$1" branch="$2" label="${4:-$2}" hash
+  local budget=$(( ${GROVE_MAX_HOSTNAME:-60} - 9 ))
+  [[ -z "${GROVE_URL_SUBDOMAIN:-}" ]] || (( budget -= ${#GROVE_URL_SUBDOMAIN} + 1 ))
+  budget="${3:-$budget}"
+  (( budget >= 14 )) || { print -u2 -- "Hostname budget is too small for a unique site label"; return 1; }
+  (( budget > 63 )) && budget=63
+  hash="$(worktree_identity_hash "$repo" "$branch")" || return 1
+  slugify_string "$repo-$label"
+  local prefix="${REPLY:0:$((budget - 13))}"
+  print -r -- "${${prefix%-}:-w}-$hash"
+}
+
 # extract_feature_name — Return last path segment of a branch name
 extract_feature_name() {
   local branch="$1"
@@ -1116,25 +1137,29 @@ check_branch_directory_match() {
   local actual_branch="$2"
   local repo="$3"
 
-  # Skip bare repo and main worktree (e.g., scooda for staging), and detached
-  # worktrees: they have no branch, so no directory name can "match" one.
-  local folder="${wt_path:t}"
-  if [[ "$folder" != *"--"* || "$actual_branch" == "$GROVE_DETACHED_BRANCH" || -z "$actual_branch" ]]; then
-    print -r -- "skip"
-    return 0
-  fi
-
-  # Extract the slug from directory name (part after repo--)
-  local dir_slug="${folder#*--}"
-
-  # Slugify the actual branch
-  slugify_branch "$actual_branch"
-  local branch_slug="$REPLY"
-
-  if [[ "$dir_slug" != "$branch_slug" ]]; then
-    print -r -- "mismatch|$branch_slug"
+  local folder="${wt_path:t}" parent="${wt_path:h}" expected
+  if [[ -z "$actual_branch" || "$actual_branch" == "${GROVE_DETACHED_BRANCH:-(detached)}" ]]; then
+    print -r -- skip
+  elif [[ "${parent:t}" == "${repo}-worktrees" ]]; then
+    local hash; hash="$(worktree_identity_hash "$repo" "$actual_branch")" || return 1
+    if [[ "$folder" == *-"$hash" || "$folder" == "$(legacy_site_name_for "$repo" "$actual_branch")" ]]; then
+      print -r -- ok
+    else
+      # An explicit move preserves the per-worktree database record and its identity hash.
+      local sidecar
+      if [[ -d "$wt_path" ]] && sidecar="$(worktree_database_file "$wt_path")" &&
+          [[ -f "$sidecar" && ! -L "$sidecar" && "$(<"$sidecar")" == *"__$hash" ]]; then
+        print -r -- ok
+        return 0
+      fi
+      expected="$(site_name_for "$repo" "$actual_branch")" || return 1
+      print -r -- "mismatch|$expected"
+    fi
+  elif [[ "$folder" == "${repo}--"* ]]; then
+    slugify_branch "$actual_branch"
+    [[ "$folder" == "${repo}--$REPLY" ]] && print -r -- ok || print -r -- "mismatch|${repo}--$REPLY"
   else
-    print -r -- "ok"
+    print -r -- skip
   fi
 }
 
@@ -1320,7 +1345,7 @@ git_dir_for() {
 worktree_path_for() {
   local repo="$1"
   local branch="$2"
-  local site_name; site_name="$(site_name_for "$repo" "$branch")"
+  local site_name; site_name="$(site_name_for "$repo" "$branch" "" "${3:-}")" || return 1
   print -r -- "$HERD_ROOT/${repo}-worktrees/${site_name}"
 }
 
@@ -1328,7 +1353,7 @@ worktree_path_for() {
 url_for() {
   local repo="$1"
   local branch="$2"
-  local site_name; site_name="$(site_name_for "$repo" "$branch")"
+  local site_name; site_name="$(site_name_for "$repo" "$branch" "" "${3:-}")" || return 1
 
   # Build URL: [subdomain.]site-name.test
   # Site name is the folder name under {repo}-worktrees/
@@ -2376,6 +2401,50 @@ check_worktree_mismatches() {
   return 0
 }
 
+# Shared by the standalone hooks and the compiled CLI. A site's name alone
+# cannot prove who owns its certificate. Its Herd link must select this folder.
+grove_herd_site() {
+  python3 -I - "$1" "$2" "$3" "${HERD_CONFIG:-$HOME/Library/Application Support/Herd/config}" "${HERD_ROOT:-$HOME/Herd}" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+mode, name, folder, config, root = sys.argv[1:]
+if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*", name):
+    sys.exit("Invalid Herd site name")
+if not os.path.isabs(folder):
+    sys.exit("An absolute worktree path is required")
+valet = Path(config) / "valet"
+sites = valet / "Sites"
+link = sites / name
+def exists(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+if exists(link):
+    if mode != "owned" and not Path(folder).is_dir():
+        sys.exit(f"Herd site '{name}' already has a link")
+    if not link.is_symlink() or link.resolve() != Path(folder).resolve():
+        sys.exit(f"Herd site '{name}' belongs to another path")
+elif mode == "owned":
+    sys.exit(f"No Herd link proves ownership of '{name}'")
+else:
+    domain = name + ".test"
+    files = [valet / "Nginx" / domain, Path(root) / name]
+    files += [valet / "Certificates" / (domain + "." + ext) for ext in ("crt", "key", "csr", "conf")]
+    if any(exists(file) for file in files):
+        sys.exit(f"Herd site '{name}' is occupied without a matching link")
+    if mode == "claim":
+        if not Path(folder).is_dir():
+            sys.exit("Worktree folder is missing")
+        sites.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(Path(folder).resolve())
+PY
+}
+
 # 05-database.sh - Database and Herd operations
 #
 # NOTE ON THE DB MODEL: grove does NOT create/back-up/drop databases itself during the
@@ -2393,6 +2462,17 @@ db_name_for() {
     worktree_database_for "$repo" "$branch" "$3"
     return $?
   fi
+  local hash prefix
+  hash="$(worktree_identity_hash "$repo" "$branch")" || return 1
+  slugify_string "$repo"
+  prefix="${REPLY//-/_}"
+  slugify_string "${4:-$branch}"
+  prefix+="__${REPLY//-/_}"
+  print -r -- "${prefix:0:50}__${hash}"
+}
+
+legacy_db_name_for() {
+  local repo="$1" branch="$2"
   # Defence-in-depth: strip backticks so the name can never break out of a
   # `quoted` MySQL identifier even if a caller bypasses upstream validation.
   repo="${repo//\`/}"
@@ -2450,7 +2530,7 @@ worktree_database_for() {
   local sidecar db_name="" expected
   sidecar="$(worktree_database_file "$wt_path")" || return 1
   if [[ -e "$sidecar" || -L "$sidecar" ]]; then
-    [[ -f "$sidecar" && -r "$sidecar" ]] || return 1
+    [[ ! -L "$sidecar" && -f "$sidecar" && -r "$sidecar" ]] || return 1
     db_name="$(<"$sidecar")"
     _validate_database_name "$db_name" || return 1
     print -r -- "$db_name"
@@ -2466,11 +2546,11 @@ worktree_database_for() {
     return 0
   fi
 
-  expected="$(worktree_path_for "$repo" "$branch")"
+  expected="$HERD_ROOT/${repo}-worktrees/$(legacy_site_name_for "$repo" "$branch")"
   # Without recorded metadata, a custom folder could be an alias OR a move.
   # Guessing either name could select an unrelated database for backup/drop.
   [[ "${wt_path:A}" == "${expected:A}" ]] || return 1
-  db_name_for "$repo" "$branch"
+  legacy_db_name_for "$repo" "$branch"
 }
 
 set_worktree_database() {
@@ -2492,30 +2572,38 @@ worktree_database_is_private() {
   local sidecar actual="" other_path other_db entry
   REPLY="database ownership could not be verified for '$wt_path'"
   sidecar="$(worktree_database_file "$wt_path")" || return 1
-  [[ -f "$sidecar" && -r "$sidecar" && "$(<"$sidecar")" == "$db_name" ]] || return 1
+  [[ ! -L "$sidecar" && -f "$sidecar" && -r "$sidecar" && "$(<"$sidecar")" == "$db_name" ]] || return 1
   actual="$(_read_config_pairs "$wt_path/.env" _database_env_pair)" || return 1
   if [[ "$require_env" == true && -z "$actual" ]] || [[ -n "$actual" && "$actual" != "$db_name" ]]; then
     REPLY="the database selected by .env differs from the recorded worktree database '$db_name'"
     return 1
   fi
 
-  local -a siblings=()
-  collect_worktrees "$(git_dir_for "$repo")" siblings
-  for entry in "${siblings[@]}"; do
-    other_path="${entry%%$'\0'*}"
-    [[ "${other_path:A}" != "${wt_path:A}" ]] || continue
-    if [[ ! -d "$other_path" ]]; then
-      REPLY="worktree '$other_path' is registered but its folder is missing, so its database cannot be checked; restore it, or run 'grove prune $repo' if it is gone for good"
-      return 1
-    fi
-    REPLY="cannot read the database selected or recorded by worktree '$other_path'"
-    other_db="$(_read_config_pairs "$other_path/.env" _database_env_pair)" || return 1
-    sidecar="$(worktree_database_file "$other_path")" || return 1
-    [[ ! -e "$sidecar" || -r "$sidecar" ]] || return 1
-    if [[ "$other_db" == "$db_name" ]] || [[ -f "$sidecar" && "$(<"$sidecar")" == "$db_name" ]]; then
-      REPLY="database '$db_name' is also selected by worktree '$other_path'"
-      return 1
-    fi
+  local registry
+  local -a members=()
+  for registry in "$HERD_ROOT"/*.git(N); do
+    REPLY="cannot verify the worktrees registered in '$registry'"
+    collect_worktrees "$registry" members || return 1
+    local other_repo="${${registry:t}%.git}"
+    for entry in "${members[@]}"; do
+      other_path="${entry%%$'\0'*}"
+      [[ "${other_path:A}" != "${wt_path:A}" ]] || continue
+      if [[ ! -d "$other_path" ]]; then
+        REPLY="worktree '$other_path' is registered but its folder is missing, so its database cannot be checked; restore it, or run 'grove prune $other_repo' if it is gone for good"
+        return 1
+      fi
+      REPLY="cannot read the database selected or recorded by worktree '$other_path'"
+      other_db="$(_read_config_pairs "$other_path/.env" _database_env_pair)" || return 1
+      sidecar="$(worktree_database_file "$other_path")" || return 1
+      [[ ! -L "$sidecar" && ( ! -e "$sidecar" || ( -f "$sidecar" && -r "$sidecar" ) ) ]] || return 1
+      if [[ -z "$other_db" && ! -f "$sidecar" ]]; then
+        other_db="$(worktree_database_for "$other_repo" "${entry#*$'\0'}" "$other_path")" || return 1
+      fi
+      if [[ "$other_db" == "$db_name" ]] || [[ -f "$sidecar" && "$(<"$sidecar")" == "$db_name" ]]; then
+        REPLY="database '$db_name' is also selected by worktree '$other_path'"
+        return 1
+      fi
+    done
   done
   REPLY=""
   return 0
@@ -2529,6 +2617,17 @@ _validate_database_name() {
     warn "Refusing database operation for invalid database name: '$db_name'"
     return 1
   fi
+}
+
+# Only the installed database hook requests a database for a new worktree.
+check_new_database_available() {
+  local repo="$1" db_name="$2" creator="$GROVE_HOOKS_DIR/post-add.d/03-create-database.sh" occupied
+  [[ "$DB_CREATE" == true && "${GROVE_SKIP_DB:-}" != true ]] || return 0
+  [[ -x "$creator" || -x "${creator:h}/$repo/${creator:t}" ]] || return 0
+  _validate_database_name "$db_name" || return 1
+  occupied="$(MYSQL_PWD="${DB_PASSWORD:-}" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -N -B \
+    -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE schema_name='$db_name';" 2>/dev/null)" || return 1
+  [[ "$occupied" == 0 ]]
 }
 
 # create_database — Create a MySQL database (respects DB_CREATE config)
@@ -2553,7 +2652,7 @@ create_database() {
   info "Creating database ${C_CYAN}$db_name${C_RESET}"
 
   # Use MYSQL_PWD env var instead of -p flag to avoid password exposure in ps
-  if MYSQL_PWD="${DB_PASSWORD:-}" "${mysql_cmd[@]}" -e "CREATE DATABASE IF NOT EXISTS \`$db_name\`;" 2>/dev/null; then
+  if MYSQL_PWD="${DB_PASSWORD:-}" "${mysql_cmd[@]}" -e "CREATE DATABASE \`$db_name\`;" 2>/dev/null; then
     ok "Database created: $db_name"
     return 0
   else
@@ -2683,7 +2782,8 @@ drop_database() {
 
 # unsecure_site — Remove Herd SSL for a site and clean up nginx/certificate files
 unsecure_site() {
-  local site_name="$1"
+  local site_name="$1" wt_path="$2"
+  grove_herd_site owned "$site_name" "$wt_path" || return 1
 
   if ! command -v herd >/dev/null 2>&1; then
     return 0
@@ -2698,12 +2798,13 @@ unsecure_site() {
   fi
 
   # Clean up Herd nginx configs and certificates to prevent stale config issues
-  cleanup_herd_site "$site_name"
+  cleanup_herd_site "$site_name" "$wt_path"
 }
 
 # cleanup_herd_site — Remove stale Herd nginx config and certificate files for a site
 cleanup_herd_site() {
-  local site_name="$1"
+  local site_name="$1" wt_path="$2"
+  grove_herd_site owned "$site_name" "$wt_path" || return 1
 
   # Validate BEFORE deriving any path we rm: site_name is interpolated straight
   # into delete targets, so a hostile value (path traversal, slash, dash, empty)
@@ -2733,6 +2834,7 @@ cleanup_herd_site() {
     fi
   done
 
+  rm -f "$HERD_CONFIG/valet/Sites/$site_name" || return 1
   if [[ "$cleaned" == true ]]; then
     dim "  Cleaned up Herd nginx config and certificates"
   fi
@@ -2819,6 +2921,16 @@ _run_single_hook() {
   if [[ "${DRY_RUN:-false}" == true ]]; then
     print -r -- "     ${hook_script#$GROVE_HOOKS_DIR/}"
     return 0
+  fi
+
+  # Older installed copies of the bundled Herd hooks act on a name without checking its owner.
+  if command -v herd >/dev/null 2>&1 && [[ "${hook_script:t}" == 01-herd-unsecure.sh && "$hook_name" == post-rm ]]; then
+    local site="${wt_path:t}" full="${app_url#*://}"
+    if ! grove_herd_site owned "$site" "$wt_path" 2>/dev/null ||
+       { [[ "$full" != "$site.test" ]] && { [[ "$full" != *."$site.test" ]] || ! grove_herd_site owned "${full%.test}" "$wt_path" 2>/dev/null; }; }; then
+      warn "Skipped Herd cleanup: cannot verify ownership of '$site' and its URL"
+      return 0
+    fi
   fi
 
   # The subshell's exit status (and therefore this function's return value) is
@@ -2991,6 +3103,7 @@ run_hooks() {
       [[ "${DRY_RUN:-false}" == true ]] || info "Running ${C_CYAN}$hook_name.d/$display_path${C_RESET}..."
       if ! _run_single_hook "$hook_script" "  $display_path" \
         "$repo" "$branch" "$branch_slug" "$wt_path" "$app_url" "$db_name" "$hook_name"; then
+        [[ "$hook_name" == post-add && "$script_name" == 03-create-database.sh ]] && return 1
         [[ $is_gating -eq 1 ]] && overall_status=1
       fi
     done
@@ -4997,12 +5110,10 @@ _undo_worktree_add() {
 # _undo_herd_site — Retire a Herd site that was secured mid-operation.
 # Args: $1 = site name (e.g. the worktree directory basename).
 _undo_herd_site() {
-  local site_name="$1"
-  [[ -n "$site_name" ]] || return 0
-  if command -v herd >/dev/null 2>&1; then
-    herd unsecure "$site_name" >/dev/null 2>&1 || true
+  local site_name="$1" wt_path="$2"
+  if command -v herd >/dev/null 2>&1 && grove_herd_site owned "$site_name" "$wt_path" 2>/dev/null; then
+    unsecure_site "$site_name" "$wt_path" || true
   fi
-  cleanup_herd_site "$site_name" 2>/dev/null || true
 }
 
 # _undo_clone — Remove a bare repo directory created by cmd_clone.
@@ -5069,24 +5180,14 @@ cmd_add() {
     derive_name="$REPLY"
   fi
 
-  local wt_path; wt_path="$(worktree_path_for "$repo" "$derive_name")"
-  local app_url; app_url="$(url_for "$repo" "$derive_name")"
-  local db_name; db_name="$(db_name_for "$repo" "$derive_name")"
+  local wt_path app_url db_name
+  wt_path="$(worktree_path_for "$repo" "$branch" "$derive_name")" ||
+    error_exit "INVALID_INPUT" "cannot generate a unique worktree site name" 2
+  app_url="$(worktree_site_url "$wt_path")"
+  db_name="$(db_name_for "$repo" "$branch" "" "$derive_name")" ||
+    error_exit "INVALID_INPUT" "cannot generate a unique worktree database name" 2
 
-  if [[ -n "$GROVE_DIR" ]]; then
-    dim "Using custom worktree dir: ${wt_path:t} (branch: $branch)"
-  else
-    # Check if site name was shortened for SSL compatibility
-    slugify_branch "$branch"
-    local full_slug="$REPLY"
-    local full_site_name="${repo}--${full_slug}"
-    local actual_site_name="${wt_path:t}"
-    if [[ "$full_site_name" != "$actual_site_name" ]]; then
-      dim "Site name shortened for SSL compatibility"
-      dim "  Full: $full_site_name (${#full_site_name} chars)"
-      dim "  Used: $actual_site_name (${#actual_site_name} chars)"
-    fi
-  fi
+  [[ -z "$GROVE_DIR" ]] || dim "Using custom worktree dir: ${wt_path:t} (branch: $branch)"
 
   # Dry-run mode - show what would happen without executing
   if [[ "$DRY_RUN" == true ]]; then
@@ -5137,6 +5238,18 @@ cmd_add() {
     return 0
   fi
 
+  [[ ! -L "${wt_path:h}" ]] || error_exit "WORKTREE_EXISTS" "worktree container is a symlink" 4
+  if command -v herd >/dev/null 2>&1 && [[ "${GROVE_SKIP_HERD:-}" != true ]]; then
+    local site
+    for site in "${wt_path:t}" "${GROVE_URL_SUBDOMAIN:+${GROVE_URL_SUBDOMAIN}.${wt_path:t}}"; do
+      [[ -z "$site" ]] || grove_herd_site available "$site" "$wt_path" ||
+        error_exit "SITE_IN_USE" "cannot claim Herd site '$site'" 4
+    done
+  fi
+
+  check_new_database_available "$repo" "$db_name" ||
+    error_exit "DATABASE_IN_USE" "database '$db_name' already exists or availability could not be verified" 4
+
   # Ensure we can fetch all branches (fix corrupted refspecs)
   ensure_fetch_refspec "$git_dir"
 
@@ -5174,7 +5287,7 @@ cmd_add() {
     fi
   fi
 
-  [[ ! -d "$wt_path" ]] || error_exit "WORKTREE_EXISTS" "worktree already exists at '$wt_path'" 4
+  [[ ! -e "$wt_path" && ! -L "$wt_path" ]] || error_exit "WORKTREE_EXISTS" "worktree already exists at '$wt_path'" 4
 
   # If branch doesn't exist anywhere, warn the user before creating
   if [[ "$branch_local" == false && "$branch_on_remote" == false ]]; then
@@ -5221,11 +5334,13 @@ cmd_add() {
   local created_from_base=false
   if [[ "$branch_local" == true ]]; then
     info "Creating worktree from existing branch: ${C_MAGENTA}$branch${C_RESET}"
-    git --git-dir="$git_dir" worktree add "$wt_path" "$branch" >&2
+    git --git-dir="$git_dir" worktree add "$wt_path" "$branch" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   elif [[ "$branch_on_remote" == true ]]; then
     # Branch exists on remote but fetch to local failed - try worktree add with remote tracking
     info "Creating worktree tracking remote branch: ${C_MAGENTA}origin/$branch${C_RESET}"
-    git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2
+    git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   else
     created_from_base=true
     # The fetch moves origin/<base> but never a local <base>, so a local base that is only behind starts from origin's.
@@ -5237,11 +5352,11 @@ cmd_add() {
       start_point="origin/$base"
     fi
     info "Creating NEW branch ${C_MAGENTA}$branch${C_RESET} from ${C_DIM}$start_point${C_RESET}"
-    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$start_point" >&2
+    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$start_point" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   fi
   # Worktree now exists on disk — register its removal (and any Herd site set up
   # by post-add hooks) so a later failure tears down the partial state.
-  transaction_register _undo_herd_site "${wt_path:t}"
   transaction_register _undo_worktree_add "$git_dir" "$wt_path"
 
   # Ensure config.worktree exists when bare repo uses extensions.worktreeConfig
@@ -5280,7 +5395,12 @@ cmd_add() {
   transaction_commit
 
   # Run post-add hooks
-  run_hooks "post-add" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
+  if ! run_hooks "post-add" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"; then
+    # A failed creator cannot establish ownership. Do not allow a later database drop.
+    local db_file; db_file="$(worktree_database_file "$wt_path")" || return 1
+    rm -f "$db_file" || error_exit "IO_ERROR" "could not clear the unverified database identity" 5
+    error_exit "HOOK_FAILED" "worktree created, but database creation failed; subsequent setup hooks were skipped" 5
+  fi
 
   # Restart Herd services to pick up new site
   restart_herd_service
@@ -5567,6 +5687,11 @@ cmd_move() {
   local new_wt_path="$wt_parent/$new_name"
   local new_site_name="$new_name"
 
+  if command -v herd >/dev/null 2>&1; then
+    grove_herd_site available "$new_site_name" "$new_wt_path" ||
+      error_exit "SITE_IN_USE" "cannot claim Herd site '$new_site_name'" 4
+  fi
+
   # Get old URL and database name for hooks
   local old_url; old_url="$(worktree_url "$repo" "$branch" "$wt_path")"
   local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" ||
@@ -5574,7 +5699,7 @@ cmd_move() {
 
   ensure_bare_repo "$git_dir"
   [[ -d "$wt_path" ]] || error_exit "WORKTREE_NOT_FOUND" "worktree not found at '$wt_path'" 3
-  [[ ! -d "$new_wt_path" ]] || error_exit "WORKTREE_EXISTS" "destination already exists: '$new_wt_path'" 4
+  [[ ! -e "$new_wt_path" && ! -L "$new_wt_path" ]] || error_exit "WORKTREE_EXISTS" "destination already exists: '$new_wt_path'" 4
 
   local current_link=""
   if current_link="$(worktree_current_link_for "$wt_path")"; then
@@ -5649,24 +5774,17 @@ cmd_move() {
     error_exit "IO_ERROR" "could not update APP_URL in '$new_wt_path/.env'" 5
   fi
 
-  # Move succeeded — now retire the old Herd site (unsecure + clean nginx/certificates)
-  if [[ "$was_secured" == true ]]; then
-    info "Unsecuring old site ${C_CYAN}${old_site_name}.test${C_RESET}"
-    herd unsecure "$old_site_name" >/dev/null 2>&1 || true
-  fi
-  if command -v herd >/dev/null 2>&1; then
-    cleanup_herd_site "$old_site_name"
-  fi
-
-  # Re-secure new site if old was secured
-  if [[ "$was_secured" == true ]]; then
-    info "Securing new site ${C_CYAN}${new_site_name}.test${C_RESET}"
-    if ! herd secure "$new_site_name" >/dev/null 2>&1; then
-      warn "Could not secure new site - you may need to run: herd secure $new_site_name"
+  if command -v herd >/dev/null 2>&1 && grove_herd_site owned "$old_site_name" "$wt_path" 2>/dev/null; then
+    if [[ "$was_secured" == true ]]; then
+      grove_herd_site claim "$new_site_name" "$new_wt_path" ||
+        error_exit "SITE_IN_USE" "cannot claim Herd site '$new_site_name'" 4
+      transaction_register _undo_herd_site "$new_site_name" "$new_wt_path"
+      herd secure "$new_site_name" >/dev/null 2>&1 ||
+        error_exit "IO_ERROR" "could not secure '$new_site_name'" 5
+      unsecure_site "$old_site_name" "$wt_path" ||
+        error_exit "IO_ERROR" "could not retire '$old_site_name'" 5
     else
-      ok "Site secured"
-      # Registered after the move undo so rollback unsecures the new site first.
-      transaction_register _undo_herd_site "$new_site_name"
+      cleanup_herd_site "$old_site_name" "$wt_path"
     fi
   fi
 
@@ -5972,8 +6090,11 @@ _restructure_migrate_one() {
 
   # Update Herd site (unsecure old, secure new) and rewrite APP_URL in .env
   if command -v herd >/dev/null 2>&1; then
-    herd unsecure "$folder" 2>/dev/null || true
-    herd secure "$new_site_name" 2>/dev/null || true
+    grove_herd_site claim "$new_site_name" "$new_path" || return 1
+    herd secure "$new_site_name" 2>/dev/null || return 1
+    if grove_herd_site owned "$folder" "$wt_path" 2>/dev/null; then
+      unsecure_site "$folder" "$wt_path" || return 1
+    fi
     dim "  Updated Herd SSL for $new_site_name"
 
     # Update APP_URL in .env if it exists (line-anchored — preserves all other keys)
@@ -7730,7 +7851,7 @@ _display_worktree() {
     print -r -- "    ${C_DIM}cd${C_RESET}      ${C_DIM}cd ${(q)wt_path}${C_RESET}"
     if [[ "$mismatch" == true ]]; then
       print -r -- "    ${C_RED}MISMATCH${C_RESET} Directory name doesn't match branch!"
-      print -r -- "      ${C_DIM}Expected:${C_RESET} ${repo}--${expected_slug}"
+      print -r -- "      ${C_DIM}Expected:${C_RESET} ${expected_slug}"
     fi
     print -r -- ""
     REPLY=""
@@ -7999,7 +8120,7 @@ cmd_status() {
       local expected_slug="${rest#*|}"
       print -r -- "  ${C_YELLOW}$dir${C_RESET}"
       print -r -- "    ${C_DIM}Current branch:${C_RESET}  ${C_MAGENTA}$actual_branch${C_RESET}"
-      print -r -- "    ${C_DIM}Expected dir:${C_RESET}    ${repo}--${expected_slug}"
+      print -r -- "    ${C_DIM}Expected dir:${C_RESET}    ${expected_slug}"
       print -r -- "    ${C_DIM}Fix:${C_RESET} Checkout correct branch or recreate worktree"
     done
   fi

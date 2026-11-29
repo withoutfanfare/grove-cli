@@ -57,7 +57,7 @@ grove_run() {
   grove_run -t local-only add testrepo feature/quiet main --dir quiet --force
   [ "$status" -eq 0 ]
   [ -z "$(git -C "$SEED" branch --list feature/quiet)" ]
-  [ "$(git -C "$HERD_ROOT/testrepo-worktrees/quiet" branch --show-current)" = "feature/quiet" ]
+  [ "$(git -C "$(worktree_path_for testrepo feature/quiet quiet)" branch --show-current)" = "feature/quiet" ]
   [[ "$stderr" == *"Skipping push (GROVE_SKIP_PUSH=true): git push -u origin feature/quiet"* ]]
   [[ "$stderr" != *"Remote branch created"* ]]
 }
@@ -80,7 +80,7 @@ grove_run() {
   git -C "$SEED" commit -q --allow-empty -m "landed after the clone"
   grove_run add testrepo feature/fresh main --dir fresh --force
   [ "$status" -eq 0 ]
-  [ "$(git -C "$HERD_ROOT/testrepo-worktrees/fresh" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse main)" ]
+  [ "$(git -C "$(worktree_path_for testrepo feature/fresh fresh)" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse main)" ]
 }
 
 @test "add: a local base with commits origin lacks is kept" {
@@ -90,7 +90,7 @@ grove_run() {
   git -C "$SEED" commit -q --allow-empty -m "landed after the clone"
   grove_run add testrepo feature/mine main --dir mine --force
   [ "$status" -eq 0 ]
-  [ "$(git -C "$HERD_ROOT/testrepo-worktrees/mine" rev-parse HEAD)" = "$mine" ]
+  [ "$(git -C "$(worktree_path_for testrepo feature/mine mine)" rev-parse HEAD)" = "$mine" ]
 }
 
 @test "add requests the complete origin base refspec" {
@@ -98,4 +98,10 @@ grove_run() {
   grove_run -t local-only add testrepo feature/base origin/main --force
   [ "$status" -eq 0 ]
   grep -F 'fetch origin main:refs/remotes/origin/main' "$GIT_TRACE"
+}
+
+@test "add accepts a template name after the long flag" {
+  grove_run add testrepo feature/quiet main --template local-only --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Skip the push (GROVE_SKIP_PUSH=true)"* ]]
 }

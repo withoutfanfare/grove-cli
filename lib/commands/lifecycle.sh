@@ -54,12 +54,10 @@ _undo_worktree_add() {
 # _undo_herd_site — Retire a Herd site that was secured mid-operation.
 # Args: $1 = site name (e.g. the worktree directory basename).
 _undo_herd_site() {
-  local site_name="$1"
-  [[ -n "$site_name" ]] || return 0
-  if command -v herd >/dev/null 2>&1; then
-    herd unsecure "$site_name" >/dev/null 2>&1 || true
+  local site_name="$1" wt_path="$2"
+  if command -v herd >/dev/null 2>&1 && grove_herd_site owned "$site_name" "$wt_path" 2>/dev/null; then
+    unsecure_site "$site_name" "$wt_path" || true
   fi
-  cleanup_herd_site "$site_name" 2>/dev/null || true
 }
 
 # _undo_clone — Remove a bare repo directory created by cmd_clone.
@@ -126,24 +124,14 @@ cmd_add() {
     derive_name="$REPLY"
   fi
 
-  local wt_path; wt_path="$(worktree_path_for "$repo" "$derive_name")"
-  local app_url; app_url="$(url_for "$repo" "$derive_name")"
-  local db_name; db_name="$(db_name_for "$repo" "$derive_name")"
+  local wt_path app_url db_name
+  wt_path="$(worktree_path_for "$repo" "$branch" "$derive_name")" ||
+    error_exit "INVALID_INPUT" "cannot generate a unique worktree site name" 2
+  app_url="$(worktree_site_url "$wt_path")"
+  db_name="$(db_name_for "$repo" "$branch" "" "$derive_name")" ||
+    error_exit "INVALID_INPUT" "cannot generate a unique worktree database name" 2
 
-  if [[ -n "$GROVE_DIR" ]]; then
-    dim "Using custom worktree dir: ${wt_path:t} (branch: $branch)"
-  else
-    # Check if site name was shortened for SSL compatibility
-    slugify_branch "$branch"
-    local full_slug="$REPLY"
-    local full_site_name="${repo}--${full_slug}"
-    local actual_site_name="${wt_path:t}"
-    if [[ "$full_site_name" != "$actual_site_name" ]]; then
-      dim "Site name shortened for SSL compatibility"
-      dim "  Full: $full_site_name (${#full_site_name} chars)"
-      dim "  Used: $actual_site_name (${#actual_site_name} chars)"
-    fi
-  fi
+  [[ -z "$GROVE_DIR" ]] || dim "Using custom worktree dir: ${wt_path:t} (branch: $branch)"
 
   # Dry-run mode - show what would happen without executing
   if [[ "$DRY_RUN" == true ]]; then
@@ -194,6 +182,18 @@ cmd_add() {
     return 0
   fi
 
+  [[ ! -L "${wt_path:h}" ]] || error_exit "WORKTREE_EXISTS" "worktree container is a symlink" 4
+  if command -v herd >/dev/null 2>&1 && [[ "${GROVE_SKIP_HERD:-}" != true ]]; then
+    local site
+    for site in "${wt_path:t}" "${GROVE_URL_SUBDOMAIN:+${GROVE_URL_SUBDOMAIN}.${wt_path:t}}"; do
+      [[ -z "$site" ]] || grove_herd_site available "$site" "$wt_path" ||
+        error_exit "SITE_IN_USE" "cannot claim Herd site '$site'" 4
+    done
+  fi
+
+  check_new_database_available "$repo" "$db_name" ||
+    error_exit "DATABASE_IN_USE" "database '$db_name' already exists or availability could not be verified" 4
+
   # Ensure we can fetch all branches (fix corrupted refspecs)
   ensure_fetch_refspec "$git_dir"
 
@@ -231,7 +231,7 @@ cmd_add() {
     fi
   fi
 
-  [[ ! -d "$wt_path" ]] || error_exit "WORKTREE_EXISTS" "worktree already exists at '$wt_path'" 4
+  [[ ! -e "$wt_path" && ! -L "$wt_path" ]] || error_exit "WORKTREE_EXISTS" "worktree already exists at '$wt_path'" 4
 
   # If branch doesn't exist anywhere, warn the user before creating
   if [[ "$branch_local" == false && "$branch_on_remote" == false ]]; then
@@ -278,11 +278,13 @@ cmd_add() {
   local created_from_base=false
   if [[ "$branch_local" == true ]]; then
     info "Creating worktree from existing branch: ${C_MAGENTA}$branch${C_RESET}"
-    git --git-dir="$git_dir" worktree add "$wt_path" "$branch" >&2
+    git --git-dir="$git_dir" worktree add "$wt_path" "$branch" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   elif [[ "$branch_on_remote" == true ]]; then
     # Branch exists on remote but fetch to local failed - try worktree add with remote tracking
     info "Creating worktree tracking remote branch: ${C_MAGENTA}origin/$branch${C_RESET}"
-    git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2
+    git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   else
     created_from_base=true
     # The fetch moves origin/<base> but never a local <base>, so a local base that is only behind starts from origin's.
@@ -294,11 +296,11 @@ cmd_add() {
       start_point="origin/$base"
     fi
     info "Creating NEW branch ${C_MAGENTA}$branch${C_RESET} from ${C_DIM}$start_point${C_RESET}"
-    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$start_point" >&2
+    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$start_point" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   fi
   # Worktree now exists on disk — register its removal (and any Herd site set up
   # by post-add hooks) so a later failure tears down the partial state.
-  transaction_register _undo_herd_site "${wt_path:t}"
   transaction_register _undo_worktree_add "$git_dir" "$wt_path"
 
   # Ensure config.worktree exists when bare repo uses extensions.worktreeConfig
@@ -337,7 +339,12 @@ cmd_add() {
   transaction_commit
 
   # Run post-add hooks
-  run_hooks "post-add" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
+  if ! run_hooks "post-add" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"; then
+    # A failed creator cannot establish ownership. Do not allow a later database drop.
+    local db_file; db_file="$(worktree_database_file "$wt_path")" || return 1
+    rm -f "$db_file" || error_exit "IO_ERROR" "could not clear the unverified database identity" 5
+    error_exit "HOOK_FAILED" "worktree created, but database creation failed; subsequent setup hooks were skipped" 5
+  fi
 
   # Restart Herd services to pick up new site
   restart_herd_service
@@ -624,6 +631,11 @@ cmd_move() {
   local new_wt_path="$wt_parent/$new_name"
   local new_site_name="$new_name"
 
+  if command -v herd >/dev/null 2>&1; then
+    grove_herd_site available "$new_site_name" "$new_wt_path" ||
+      error_exit "SITE_IN_USE" "cannot claim Herd site '$new_site_name'" 4
+  fi
+
   # Get old URL and database name for hooks
   local old_url; old_url="$(worktree_url "$repo" "$branch" "$wt_path")"
   local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" ||
@@ -631,7 +643,7 @@ cmd_move() {
 
   ensure_bare_repo "$git_dir"
   [[ -d "$wt_path" ]] || error_exit "WORKTREE_NOT_FOUND" "worktree not found at '$wt_path'" 3
-  [[ ! -d "$new_wt_path" ]] || error_exit "WORKTREE_EXISTS" "destination already exists: '$new_wt_path'" 4
+  [[ ! -e "$new_wt_path" && ! -L "$new_wt_path" ]] || error_exit "WORKTREE_EXISTS" "destination already exists: '$new_wt_path'" 4
 
   local current_link=""
   if current_link="$(worktree_current_link_for "$wt_path")"; then
@@ -706,24 +718,17 @@ cmd_move() {
     error_exit "IO_ERROR" "could not update APP_URL in '$new_wt_path/.env'" 5
   fi
 
-  # Move succeeded — now retire the old Herd site (unsecure + clean nginx/certificates)
-  if [[ "$was_secured" == true ]]; then
-    info "Unsecuring old site ${C_CYAN}${old_site_name}.test${C_RESET}"
-    herd unsecure "$old_site_name" >/dev/null 2>&1 || true
-  fi
-  if command -v herd >/dev/null 2>&1; then
-    cleanup_herd_site "$old_site_name"
-  fi
-
-  # Re-secure new site if old was secured
-  if [[ "$was_secured" == true ]]; then
-    info "Securing new site ${C_CYAN}${new_site_name}.test${C_RESET}"
-    if ! herd secure "$new_site_name" >/dev/null 2>&1; then
-      warn "Could not secure new site - you may need to run: herd secure $new_site_name"
+  if command -v herd >/dev/null 2>&1 && grove_herd_site owned "$old_site_name" "$wt_path" 2>/dev/null; then
+    if [[ "$was_secured" == true ]]; then
+      grove_herd_site claim "$new_site_name" "$new_wt_path" ||
+        error_exit "SITE_IN_USE" "cannot claim Herd site '$new_site_name'" 4
+      transaction_register _undo_herd_site "$new_site_name" "$new_wt_path"
+      herd secure "$new_site_name" >/dev/null 2>&1 ||
+        error_exit "IO_ERROR" "could not secure '$new_site_name'" 5
+      unsecure_site "$old_site_name" "$wt_path" ||
+        error_exit "IO_ERROR" "could not retire '$old_site_name'" 5
     else
-      ok "Site secured"
-      # Registered after the move undo so rollback unsecures the new site first.
-      transaction_register _undo_herd_site "$new_site_name"
+      cleanup_herd_site "$old_site_name" "$wt_path"
     fi
   fi
 
@@ -1029,8 +1034,11 @@ _restructure_migrate_one() {
 
   # Update Herd site (unsecure old, secure new) and rewrite APP_URL in .env
   if command -v herd >/dev/null 2>&1; then
-    herd unsecure "$folder" 2>/dev/null || true
-    herd secure "$new_site_name" 2>/dev/null || true
+    grove_herd_site claim "$new_site_name" "$new_path" || return 1
+    herd secure "$new_site_name" 2>/dev/null || return 1
+    if grove_herd_site owned "$folder" "$wt_path" 2>/dev/null; then
+      unsecure_site "$folder" "$wt_path" || return 1
+    fi
     dim "  Updated Herd SSL for $new_site_name"
 
     # Update APP_URL in .env if it exists (line-anchored — preserves all other keys)

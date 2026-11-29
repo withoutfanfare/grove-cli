@@ -191,7 +191,7 @@ _display_worktree() {
     print -r -- "    ${C_DIM}cd${C_RESET}      ${C_DIM}cd ${(q)wt_path}${C_RESET}"
     if [[ "$mismatch" == true ]]; then
       print -r -- "    ${C_RED}MISMATCH${C_RESET} Directory name doesn't match branch!"
-      print -r -- "      ${C_DIM}Expected:${C_RESET} ${repo}--${expected_slug}"
+      print -r -- "      ${C_DIM}Expected:${C_RESET} ${expected_slug}"
     fi
     print -r -- ""
     REPLY=""
@@ -460,7 +460,7 @@ cmd_status() {
       local expected_slug="${rest#*|}"
       print -r -- "  ${C_YELLOW}$dir${C_RESET}"
       print -r -- "    ${C_DIM}Current branch:${C_RESET}  ${C_MAGENTA}$actual_branch${C_RESET}"
-      print -r -- "    ${C_DIM}Expected dir:${C_RESET}    ${repo}--${expected_slug}"
+      print -r -- "    ${C_DIM}Expected dir:${C_RESET}    ${expected_slug}"
       print -r -- "    ${C_DIM}Fix:${C_RESET} Checkout correct branch or recreate worktree"
     done
   fi

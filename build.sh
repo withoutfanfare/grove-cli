@@ -56,6 +56,7 @@ MODULES=(
   "02-validation.sh"
   "03-paths.sh"
   "04-git.sh"
+  "../examples/hooks/_lib/herd-site.sh"
   "05-database.sh"
   "06-hooks.sh"
   "07-templates.sh"

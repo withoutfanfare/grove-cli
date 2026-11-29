@@ -9,6 +9,8 @@ setup() {
   mkdir -p "$BUILD_FIXTURE"
   cp "$GROVE_ROOT/build.sh" "$BUILD_FIXTURE/build.sh"
   cp -R "$GROVE_ROOT/lib" "$BUILD_FIXTURE/lib"
+  mkdir -p "$BUILD_FIXTURE/examples/hooks/_lib"
+  cp "$GROVE_ROOT/examples/hooks/_lib/herd-site.sh" "$BUILD_FIXTURE/examples/hooks/_lib/"
   cp -R "$GROVE_ROOT/tools" "$BUILD_FIXTURE/tools"
 }
 

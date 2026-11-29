@@ -213,7 +213,7 @@ NPM
   grove_run add demo feature/new main --force --json
   [ "$status" -eq 0 ]
   OUTPUT="$output" python3 -c 'import json,os; assert json.loads(os.environ["OUTPUT"])["branch"] == "feature/new"'
-  [ -d "$HERD_ROOT/demo-worktrees/feature-new" ]
+  [ -d "$(worktree_path_for demo feature/new)" ]
 }
 
 @test "add --json: refused new-branch creation emits one JSON error" {
@@ -241,36 +241,40 @@ NPM
   record_hooks
   grove_run add demo feature/long main --dir short --force --json
   [ "$status" -eq 0 ]
-  printf 'APP_URL=https://short.test\n' > "$HERD_ROOT/demo-worktrees/short/.env"
+  local wt db url
+  wt="$(worktree_path_for demo feature/long short)"
+  db="$(db_name_for demo feature/long '' short)"
+  url="https://api.${wt##*/}.test"
+  printf 'APP_URL=https://%s.test\n' "${wt##*/}" > "$wt/.env"
   grove_run info demo feature/long --json
   [ "$status" -eq 0 ]
-  OUTPUT="$output" python3 -c 'import json,os; d=json.loads(os.environ["OUTPUT"]); assert d["database"]["name"] == "demo__short"; assert d["url"] == "https://api.short.test"'
-  git -C "$HERD_ROOT/demo-worktrees/short" add -f .env
-  git -C "$HERD_ROOT/demo-worktrees/short" -c user.name=Test -c user.email=test@example.invalid commit -q -m env
-  git -C "$HERD_ROOT/demo-worktrees/short" branch --set-upstream-to=origin/main >/dev/null
+  DB="$db" URL="$url" OUTPUT="$output" python3 -c 'import json,os; d=json.loads(os.environ["OUTPUT"]); assert d["database"]["name"] == os.environ["DB"]; assert d["url"] == os.environ["URL"]'
+  git -C "$wt" add -f .env
+  git -C "$wt" -c user.name=Test -c user.email=test@example.invalid commit -q -m env
+  git -C "$wt" branch --set-upstream-to=origin/main >/dev/null
   grove_run pull demo feature/long --json
   [ "$status" -eq 0 ]
-  OUTPUT="$output" python3 -c 'import json,os; assert json.loads(os.environ["OUTPUT"])["success"] is True'
+  DB="$db" URL="$url" OUTPUT="$output" python3 -c 'import json,os; assert json.loads(os.environ["OUTPUT"])["success"] is True'
   grove_run sync demo feature/long main --json
   [ "$status" -eq 0 ]
-  OUTPUT="$output" python3 -c 'import json,os; assert json.loads(os.environ["OUTPUT"])["success"] is True'
-  grep -qx 'post-pull|demo__short|https://api.short.test' "$HERD_ROOT/hook-events"
-  grep -qx 'post-sync|demo__short|https://api.short.test' "$HERD_ROOT/hook-events"
+  DB="$db" URL="$url" OUTPUT="$output" python3 -c 'import json,os; assert json.loads(os.environ["OUTPUT"])["success"] is True'
+  grep -Fxq "post-pull|$db|$url" "$HERD_ROOT/hook-events"
+  grep -Fxq "post-sync|$db|$url" "$HERD_ROOT/hook-events"
   grove_run move demo feature/long renamed --force
   [ "$status" -eq 0 ]
   grove_run info demo feature/long --json
   [ "$status" -eq 0 ]
-  OUTPUT="$output" python3 -c 'import json,os; d=json.loads(os.environ["OUTPUT"]); assert d["database"]["name"] == "demo__short"; assert d["url"] == "https://api.renamed.test"'
+  DB="$db" URL="$url" OUTPUT="$output" python3 -c 'import json,os; d=json.loads(os.environ["OUTPUT"]); assert d["database"]["name"] == os.environ["DB"]; assert d["url"] == "https://api.renamed.test"'
   # The move rewrote APP_URL in .env. The removal gate blocks on any
   # uncommitted change and --force does not bypass it, so save that first.
   git -C "$HERD_ROOT/demo-worktrees/renamed" -c user.name=Test -c user.email=test@example.invalid commit -q -am env-moved
   grove_run rm demo feature/long --force --drop-db --json
   [ "$status" -eq 0 ]
   [ ! -d "$HERD_ROOT/demo-worktrees/renamed" ]
-  grep -qx 'pre-move|demo__short|https://api.short.test' "$HERD_ROOT/hook-events"
-  grep -qx 'post-move|demo__short|https://api.renamed.test' "$HERD_ROOT/hook-events"
-  grep -qx 'pre-rm|demo__short|https://api.renamed.test' "$HERD_ROOT/hook-events"
-  grep -qx 'post-rm|demo__short|https://api.renamed.test' "$HERD_ROOT/hook-events"
+  grep -Fxq "pre-move|$db|$url" "$HERD_ROOT/hook-events"
+  grep -Fxq "post-move|$db|https://api.renamed.test" "$HERD_ROOT/hook-events"
+  grep -Fxq "pre-rm|$db|https://api.renamed.test" "$HERD_ROOT/hook-events"
+  grep -Fxq "post-rm|$db|https://api.renamed.test" "$HERD_ROOT/hook-events"
 }
 
 @test "legacy alias: an explicit database in env survives a move" {

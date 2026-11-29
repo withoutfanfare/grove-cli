@@ -143,9 +143,9 @@ Normally, you have one working directory per repository. If you're working on a 
 ~/Herd/
 ├── example-app.git/                    # Bare repo (stores all git data)
 └── example-app-worktrees/              # Worktrees organised by repo
-    ├── example-app/                    # staging branch
-    ├── login/                          # feature/login branch
-    └── bugfix-123/                     # bugfix/123 branch
+    ├── example-app-staging-a7a1a7f0a225/
+    ├── example-app-feature-login-4912dd0d3e6b/
+    └── example-app-bugfix-123-ecfe2fe56af9/
 ```
 
 Each worktree is a fully functional working directory with its own `.env`, `vendor/`, `node_modules/`, etc. You can have them all running simultaneously with different URLs in Laravel Herd.
@@ -165,15 +165,15 @@ Think of each worktree as a **dedicated workspace** for one branch:
 
 | Directory | Branch | Purpose |
 |-----------|--------|---------|
-| `example-app-worktrees/example-app` | `staging` | Integration testing, merges |
-| `example-app-worktrees/login` | `feature/login` | Login feature development |
-| `example-app-worktrees/bugfix-cart` | `bugfix/cart` | Cart bug fix |
+| `example-app-worktrees/example-app-staging-a7a1a7f0a225` | `staging` | Integration testing, merges |
+| `example-app-worktrees/example-app-feature-login-4912dd0d3e6b` | `feature/login` | Login feature development |
+| `example-app-worktrees/example-app-bugfix-cart-7d12c3103afd` | `bugfix/cart` | Cart bug fix |
 
 You don't "switch branches" -- you **switch worktrees**.
 
 If you accidentally ran `git checkout` inside a worktree, `grove status` will warn you. Fix it:
 ```bash
-cd ~/Herd/example-app-worktrees/login
+cd ~/Herd/example-app-worktrees/example-app-feature-login-4912dd0d3e6b
 git checkout feature/login              # Put the right branch back
 ```
 
@@ -594,10 +594,18 @@ gcd() {
 
 ### Database per worktree
 
-grove core never creates databases; the bundled example hooks do, when `DB_CREATE=true` and the hooks are installed. `DB_CREATE` and `DB_BACKUP` are gates: when enabled, the reference helpers shipped in `examples/hooks/` (invoked by your lifecycle hooks) create and back up a per-worktree database named `<repo>__<branch_slug>` (the *slug* is the filesystem-safe form of the branch name):
-- `example-app` + `feature/login` = `example_app__feature_login`
+The bundled database hook creates a database when `DB_CREATE=true`. New databases have a readable prefix and a 12-character hash of the original repository and branch names. For example, `example-app` and `feature/login` use `example_app__feature_login__4912dd0d3e6b`. An alias changes the readable prefix. MySQL names stay within 64 characters.
 
-Install the example database hooks and set `DB_DATABASE` in your project's `.env.example` (the file the `post-add` database hook reads to know which database to create), and the hooks handle the rest. See also [Database not created](#database-not-created) in Troubleshooting.
+### Migration plan for existing folders, sites and databases
+
+Grove applies the new names on creation. Existing worktrees use their registered Git paths. The per-worktree `grove-database` record takes priority, followed by a literal `DB_DATABASE` in the worktree’s `.env`. A legacy worktree at its original standard path can still use its old generated name.
+
+1. Inventory one repository at a time with `grove ls <repo> --json` and `grove info <repo> <branch> --json`. Record the Git path, actual Herd link targets (including subdomains), URL, database and any live-site selector. Check for another repository using each name.
+2. Leave shared or unverified names in place until an owner confirms every consumer. For an optional rename, preview the proposed names with `grove add <repo> <branch> --dry-run`. Check the destination folder, Herd links, certificates and database are available. Schedule a maintenance window and verify backups of local files and the database.
+3. Move one confirmed worktree with `grove move <repo> <branch> <new-folder>`. The move preserves the database record. Verify the Git branch, both Herd link targets, TLS, application URL and live-site selector before changing another worktree. Repoint subdomain links and the selector explicitly if needed.
+4. Database renaming is optional and independent. The database administrator can create a new database and copy the verified backup into it during the window. Check the copy, point the worktree’s `.env` and Git-side `grove-database` record at it, then verify the application reads and writes to the intended database. Keep the old database and backups for rollback.
+5. If verification fails, restore the previous selectors, application settings and database record, and return the folder and its owned Herd links to their recorded locations. Retire an old site or database only once every recorded consumer has moved and its owner approves.
+
 
 ---
 

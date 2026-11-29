@@ -82,6 +82,16 @@ _run_single_hook() {
     return 0
   fi
 
+  # Older installed copies of the bundled Herd hooks act on a name without checking its owner.
+  if command -v herd >/dev/null 2>&1 && [[ "${hook_script:t}" == 01-herd-unsecure.sh && "$hook_name" == post-rm ]]; then
+    local site="${wt_path:t}" full="${app_url#*://}"
+    if ! grove_herd_site owned "$site" "$wt_path" 2>/dev/null ||
+       { [[ "$full" != "$site.test" ]] && { [[ "$full" != *."$site.test" ]] || ! grove_herd_site owned "${full%.test}" "$wt_path" 2>/dev/null; }; }; then
+      warn "Skipped Herd cleanup: cannot verify ownership of '$site' and its URL"
+      return 0
+    fi
+  fi
+
   # The subshell's exit status (and therefore this function's return value) is
   # the hook's own exit status, so callers can gate on pre-* hook failures.
   (
@@ -252,6 +262,7 @@ run_hooks() {
       [[ "${DRY_RUN:-false}" == true ]] || info "Running ${C_CYAN}$hook_name.d/$display_path${C_RESET}..."
       if ! _run_single_hook "$hook_script" "  $display_path" \
         "$repo" "$branch" "$branch_slug" "$wt_path" "$app_url" "$db_name" "$hook_name"; then
+        [[ "$hook_name" == post-add && "$script_name" == 03-create-database.sh ]] && return 1
         [[ $is_gating -eq 1 ]] && overall_status=1
       fi
     done

@@ -203,15 +203,15 @@ _real_site_name() {
   [ "$status" -eq 0 ]
   bob="$output"
 
-  [ "$alice" = "alice-dashboard" ]
-  [ "$bob" = "bob-dashboard" ]
+  [[ "$alice" =~ ^myrepo-alice-dashboard-[0-9a-f]{12}$ ]]
+  [[ "$bob" =~ ^myrepo-bob-dashboard-[0-9a-f]{12}$ ]]
   [ "$alice" != "$bob" ]
 }
 
-@test "site_name_for(real): main branch uses repo name" {
+@test "site_name_for(real): main branch includes repo and branch" {
   run _real_site_name "myrepo" "main"
   [ "$status" -eq 0 ]
-  [ "$output" = "myrepo" ]
+  [[ "$output" =~ ^myrepo-main-[0-9a-f]{12}$ ]]
 }
 
 @test "site_name_for(real): all-separator branch gets deterministic fallback" {
@@ -219,5 +219,5 @@ _real_site_name() {
   [ "$status" -eq 0 ]
   # Must never be empty (would yield https://.test) — deterministic wt-<hash>
   [ -n "$output" ]
-  [[ "$output" == wt-* ]]
+  [[ "$output" =~ ^myrepo-[0-9a-f]{12}$ ]]
 }
