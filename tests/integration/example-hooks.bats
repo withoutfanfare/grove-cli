@@ -31,7 +31,7 @@ EOF
 
   [ "$status" -eq 0 ]
   [[ "$output" == *"password=placeholder#fragment"* ]]
-  [[ "$output" == *"user=o\\'connor"* ]]
+  [[ "$output" == *"user=o'connor"* ]]
   [[ "$output" == *"host=localhost"* ]]
   [[ "$output" == *"root=$TEST_HOME/Herd"* ]]
 }
@@ -1010,4 +1010,12 @@ STUB
   run env HOME="$TEST_HOME" PATH="$HOOK_TEST_DIR/bin:$PATH" GROVE_CONFIG="$TEST_TEMP_DIR/global.conf" GROVE_REPO=myapp GROVE_DB_NAME=myapp_test bash "$EXAMPLE_HOOKS/post-add.d/myapp/02-import-database.sh"
   [ "$status" -eq 0 ]
   [[ "$output" == *"imported successfully"* ]]
+}
+
+@test "CLI and hook readers decode a quoted trailing backslash and escaped quote identically" {
+  printf '%s\n' 'DB_USER="name\"part\\end\\"' > "$GROVE_CONFIG"
+  run zsh -c 'source "$1/lib/01-core.sh"; capture() { print -r -- "$2"; }; _read_config_pairs "$GROVE_CONFIG" capture' _ "$GROVE_ROOT"
+  [ "$output" = 'name"part\end\' ]
+  run bash -c 'source "$1/_lib/load-config.sh"; printf "%s" "$DB_USER"' _ "$EXAMPLE_HOOKS"
+  [ "$output" = 'name"part\end\' ]
 }

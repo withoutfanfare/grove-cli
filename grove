@@ -173,7 +173,7 @@ _read_config_pairs() {
   local handler="$2"
   [[ -f "$file" ]] || return 0
 
-  local key value quote char parsed escaped
+  local key value quote char parsed
   while IFS='=' read -r key value || [[ -n "$key" ]]; do
     # Skip lines with null bytes (potential injection attempt)
     [[ "$key" == *$'\0'* || "$value" == *$'\0'* ]] && continue
@@ -195,30 +195,28 @@ _read_config_pairs() {
         quote="${value:0:1}"
         value="${value:1}"
         parsed=""
-        escaped=false
         # ponytail: config values are short; use an indexed parser if long
         # quoted values ever become supported input.
         while [[ -n "$value" ]]; do
           char="${value:0:1}"
           value="${value:1}"
-          if [[ "$char" == "$quote" && "$escaped" != "true" ]]; then
+          if [[ "$char" == "$quote" ]]; then
             break
           fi
-          parsed+="$char"
-          if [[ "$char" == \\ && "$escaped" != "true" ]]; then
-            escaped=true
-          else
-            escaped=false
+          if [[ "$char" == \\ && ( "${value:0:1}" == "$quote" || "${value:0:1}" == \\ ) ]]; then
+            char="${value:0:1}"
+            value="${value:1}"
           fi
+          parsed+="$char"
         done
         value="$parsed"
         ;;
       *)
         # Strip only whitespace-prefixed comments; pass#word remains literal.
         [[ "$value" == *[[:space:]]#* ]] && value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
         ;;
     esac
-    value="${value%"${value##*[![:space:]]}"}"
 
     # Expand $HOME and a leading ~ for path-typed keys only, so path values like
     # HERD_ROOT=$HOME/Herd or ~/Herd work (the parser does not source the file, so
@@ -11324,17 +11322,11 @@ DB_HOST="$db_host"
 DB_USER="$db_user"
 EOF
 
-    # Only write password if provided. The config parser ends a quoted value
-    # at its first matching quote, so pick the quote the password lacks.
     if [[ -n "$db_password" ]]; then
       warn "   Database password will be stored in plain text"
-      if [[ "$db_password" != *'"'* ]]; then
-        print -r -- "DB_PASSWORD=\"$db_password\"" >> "$config_file"
-      elif [[ "$db_password" != *"'"* ]]; then
-        print -r -- "DB_PASSWORD='$db_password'" >> "$config_file"
-      else
-        warn "   The password contains both ' and \" and cannot be stored; set DB_PASSWORD in the environment instead"
-      fi
+      db_password="${db_password//\\/\\\\}"
+      db_password="${db_password//\"/\\\"}"
+      print -r -- "DB_PASSWORD=\"$db_password\"" >> "$config_file"
     fi
 
     cat >> "$config_file" << EOF

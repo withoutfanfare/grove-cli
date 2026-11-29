@@ -537,17 +537,11 @@ DB_HOST="$db_host"
 DB_USER="$db_user"
 EOF
 
-    # Only write password if provided. The config parser ends a quoted value
-    # at its first matching quote, so pick the quote the password lacks.
     if [[ -n "$db_password" ]]; then
       warn "   Database password will be stored in plain text"
-      if [[ "$db_password" != *'"'* ]]; then
-        print -r -- "DB_PASSWORD=\"$db_password\"" >> "$config_file"
-      elif [[ "$db_password" != *"'"* ]]; then
-        print -r -- "DB_PASSWORD='$db_password'" >> "$config_file"
-      else
-        warn "   The password contains both ' and \" and cannot be stored; set DB_PASSWORD in the environment instead"
-      fi
+      db_password="${db_password//\\/\\\\}"
+      db_password="${db_password//\"/\\\"}"
+      print -r -- "DB_PASSWORD=\"$db_password\"" >> "$config_file"
     fi
 
     cat >> "$config_file" << EOF

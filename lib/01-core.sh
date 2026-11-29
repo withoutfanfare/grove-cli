@@ -96,7 +96,7 @@ _read_config_pairs() {
   local handler="$2"
   [[ -f "$file" ]] || return 0
 
-  local key value quote char parsed escaped
+  local key value quote char parsed
   while IFS='=' read -r key value || [[ -n "$key" ]]; do
     # Skip lines with null bytes (potential injection attempt)
     [[ "$key" == *$'\0'* || "$value" == *$'\0'* ]] && continue
@@ -118,30 +118,28 @@ _read_config_pairs() {
         quote="${value:0:1}"
         value="${value:1}"
         parsed=""
-        escaped=false
         # ponytail: config values are short; use an indexed parser if long
         # quoted values ever become supported input.
         while [[ -n "$value" ]]; do
           char="${value:0:1}"
           value="${value:1}"
-          if [[ "$char" == "$quote" && "$escaped" != "true" ]]; then
+          if [[ "$char" == "$quote" ]]; then
             break
           fi
-          parsed+="$char"
-          if [[ "$char" == \\ && "$escaped" != "true" ]]; then
-            escaped=true
-          else
-            escaped=false
+          if [[ "$char" == \\ && ( "${value:0:1}" == "$quote" || "${value:0:1}" == \\ ) ]]; then
+            char="${value:0:1}"
+            value="${value:1}"
           fi
+          parsed+="$char"
         done
         value="$parsed"
         ;;
       *)
         # Strip only whitespace-prefixed comments; pass#word remains literal.
         [[ "$value" == *[[:space:]]#* ]] && value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
         ;;
     esac
-    value="${value%"${value##*[![:space:]]}"}"
 
     # Expand $HOME and a leading ~ for path-typed keys only, so path values like
     # HERD_ROOT=$HOME/Herd or ~/Herd work (the parser does not source the file, so
