@@ -22,8 +22,10 @@
 # chose, so it fails instead.
 removal_check_binary() {
   if [[ -n "${GROVE_REMOVAL_CHECK_BIN:-}" ]]; then
-    command -v "$GROVE_REMOVAL_CHECK_BIN" >/dev/null 2>&1 || return 1
-    print -r -- "$GROVE_REMOVAL_CHECK_BIN"
+    local resolved
+    resolved="$(command -v -- "$GROVE_REMOVAL_CHECK_BIN")" || return 1
+    [[ "$resolved" == */* && -f "$resolved" && -x "$resolved" ]] || return 1
+    print -r -- "${resolved:a}"
     return 0
   fi
 

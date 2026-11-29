@@ -405,3 +405,11 @@ GATE
   [[ "$output" == *"HOOK:post-rm"* ]]
   git --git-dir="$GIT_DIR_FIXTURE" worktree list --porcelain | grep -Fx "worktree $registered"
 }
+
+@test "explicit removal gate must resolve to a file, not a builtin or function" {
+  for invalid in true : ok; do
+    run env GROVE_REMOVAL_CHECK_BIN="$invalid" zsh -c "source '$GATE_FNS'; removal_gate '$WT' || { print -r -- \"\$REPLY\"; exit 1; }"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"not an executable"* ]]
+  done
+}
