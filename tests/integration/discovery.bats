@@ -260,12 +260,22 @@ assert data[0]["url"] == "https://alpha.test/a|b", data
   [[ "$output" != *"forged"* ]]
 }
 
-# ============================================================================
-# Skipped: cases requiring Herd / MySQL
-# ============================================================================
-
-@test "grove info --json database.exists (requires MySQL) - skipped" {
-  skip "Requires a live MySQL server and Herd-provisioned database"
+@test "info reports database existence from the read-only schema lookup" {
+  make_repo_worktree alpha feature/test alpha-wt
+  local wt="$HERD_ROOT/alpha-wt"
+  printf '%s\n' alpha__fixture > "$(git -C "$wt" rev-parse --git-path grove-database)"
+  mkdir "$TEST_TEMP_DIR/mysql-bin"
+  cat > "$TEST_TEMP_DIR/mysql-bin/mysql" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *"SELECT 1 FROM information_schema.schemata WHERE schema_name='alpha__fixture'") printf '1\n' ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod +x "$TEST_TEMP_DIR/mysql-bin/mysql"
+  PATH="$TEST_TEMP_DIR/mysql-bin:$PATH" GROVE_INFO_FAST=false run_grove info alpha feature/test --json
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["database"]["exists"] is True'
 }
 
 @test "recent uses nested source edits when the worktree folder timestamp is old" {

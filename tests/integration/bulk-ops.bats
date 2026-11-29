@@ -294,12 +294,12 @@ SCRIPT
   [ ! -f "$HERD_ROOT/pwned" ]
 }
 
-# ============================================================================
-# Builds that need a real toolchain are out of scope here
-# ============================================================================
-
-@test "build-all: real npm build is not exercised here" {
-  # The npm-build path requires a worktree with package.json and a working npm
-  # toolchain; that is covered by manual/e2e testing, not this integration suite.
-  skip "real npm build requires a node toolchain - out of scope for integration tests"
+@test "build-all runs the package build in its worktree" {
+  seed_repo_with_worktree localbuild main
+  local wt="$HERD_ROOT/localbuild-worktrees/main"
+  printf '%s\n' '{"scripts":{"build":"node build.cjs"}}' > "$wt/package.json"
+  printf '%s\n' "require('node:fs').writeFileSync('built', process.cwd())" > "$wt/build.cjs"
+  run_grove build-all localbuild
+  [ "$status" -eq 0 ]
+  [ "$(cat "$wt/built")" = "$(cd "$wt" && pwd -P)" ]
 }
