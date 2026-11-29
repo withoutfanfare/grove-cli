@@ -404,11 +404,15 @@ dim()  { [[ "$QUIET" == true ]] || print -r -- "${C_DIM}$*${C_RESET}" >&2; }
 
 # Output structured error JSON and exit
 # Usage: die_json "ERROR_CODE" "Human readable message" [exit_code]
-# Error codes: INVALID_INPUT, INVALID_BRANCH, INVALID_REPO (exit 2)
-#              REPO_NOT_FOUND, BRANCH_NOT_FOUND, WORKTREE_NOT_FOUND (exit 3)
-#              GIT_ERROR, WORKTREE_EXISTS, PROTECTED_BRANCH (exit 4)
-#              DB_ERROR, HOOK_FAILED, IO_ERROR (exit 5)
+# Error codes: ERROR (exit 1) - generic, from die() in --json mode
+#              INVALID_INPUT, INVALID_BRANCH, INVALID_REPO (exit 2)
+#              REPO_NOT_FOUND, BRANCH_NOT_FOUND, WORKTREE_NOT_FOUND, REPO_EXISTS (exit 3)
+#              GIT_ERROR, WORKTREE_EXISTS, PROTECTED_BRANCH, SITE_IN_USE, DATABASE_IN_USE (exit 4)
+#              HOOK_FAILED, IO_ERROR, COMMAND_FAILED, DATABASE_UNKNOWN, DATABASE_UNSAFE (exit 5)
 #              REMOVAL_BLOCKED (exit 6) - the removal gate found unsaved work or a live session
+#              WORKTREE_LOCKED (exit 6) - the worktree is locked (grove lock); unlock it first
+#              WORKTREE_IN_USE (exit 6) - the primary checkout, or the worktree the live site uses
+#              (grove fetch exits 1 with GIT_ERROR when the fetch fails)
 die_json() {
   local code="$1"
   local message="$2"
@@ -1247,6 +1251,32 @@ resolve_detached_worktree_path() {
         wt="" ;;
     esac
   done < <(git --git-dir="$git_dir" worktree list --porcelain 2>/dev/null; print)
+  return 1
+}
+
+# worktree_lock_reason — Succeed when Git has the worktree locked; REPLY holds the reason
+#
+# The lock is Git's own (`git worktree lock`), so `grove lock`, Git, Codex and
+# other worktree tools all see the same thing. Read from the repository, not the
+# folder, so a locked worktree whose folder is offline still reads as locked.
+worktree_lock_reason() {
+  local git_dir="$1" target="${2:A}" line wt=""
+  REPLY=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt="${line#worktree }" ;;
+      locked|"locked "*)
+        if [[ "${wt:A}" == "$target" ]]; then
+          REPLY="${${line#locked}# }"
+          # Git quotes a reason holding quotes or backslashes ("{\"owner\":…}"); show it plainly.
+          if [[ "$REPLY" == \"*\" ]]; then
+            REPLY="${${REPLY:1:-1}//\\\"/\"}"
+            REPLY="${REPLY//\\\\/\\}"
+          fi
+          return 0
+        fi ;;
+    esac
+  done < <(git --git-dir="$git_dir" worktree list --porcelain 2>/dev/null)
   return 1
 }
 
@@ -5462,6 +5492,10 @@ cmd_rm() {
   if [[ -d "$wt_path/.git" && "${git_dir:A}" == "${wt_path:A}/.git" ]]; then
     error_exit "WORKTREE_IN_USE" "cannot remove the repository's primary checkout" 6
   fi
+  # A lock is the owner saying "never remove this". No flag lifts it: unlock first.
+  if worktree_lock_reason "$git_dir" "$wt_path"; then
+    error_exit "WORKTREE_LOCKED" "worktree is locked${REPLY:+ ($REPLY)}; run 'grove unlock $repo ${branch:-<branch>}' first if you really mean to remove it" 6
+  fi
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
   # Only a requested drop depends on the database. When it cannot be identified,
   # remove the worktree but never back up or drop a guessed name.
@@ -5577,14 +5611,6 @@ cmd_rm() {
     # does not abort the script under 'set -e' (a plain assignment would).
     remove_status=0
     remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
-    # A worktree locked by another tool (e.g. Supacode) refuses a single --force.
-    # With -f the user has asked to remove it regardless, so unlock and retry.
-    if (( remove_status != 0 )) && [[ "$remove_output" == *"locked working tree"* ]]; then
-      warn "Worktree is locked - unlocking and retrying..."
-      git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null || true
-      remove_status=0
-      remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
-    fi
     if (( remove_status != 0 )); then
       # Handle "Directory not empty" caused by untracked files left in the worktree directory
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
@@ -5808,6 +5834,55 @@ cmd_move() {
   print -r -- "  ${C_DIM}Path:${C_RESET} ${C_CYAN}$new_wt_path${C_RESET}"
   print -r -- "  ${C_DIM}URL:${C_RESET}  ${C_CYAN}$new_url${C_RESET}"
   print -r -- ""
+}
+
+# cmd_lock / cmd_unlock — Mark a worktree so nothing removes it by mistake
+#
+# Uses Git's own worktree lock, so `grove rm` (any flags), Git's prune and other
+# worktree tools all refuse it until it is unlocked.
+cmd_lock() { _set_worktree_lock lock "$@"; }
+# `grove unlock <repo>` (no branch) still clears stale index.lock files: cmd_unlock.
+cmd_unlock_worktree() { _set_worktree_lock unlock "$@"; }
+
+_set_worktree_lock() {
+  local action="$1" repo="${2:-}" branch="${3:-}" reason="${4:-}"
+  [[ -n "$repo" && -n "$branch" ]] ||
+    error_exit "INVALID_INPUT" "Usage: grove lock <repo> <branch> [reason] | grove unlock <repo> <branch>" 2
+  validate_name "$repo" "repository"
+  validate_name "$branch" "branch"
+  local git_dir wt_path locked=false
+  git_dir="$(git_dir_for "$repo")"
+  wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
+    error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+
+  if worktree_lock_reason "$git_dir" "$wt_path"; then
+    locked=true
+  fi
+  if [[ "$action" == lock && "$locked" == false ]]; then
+    [[ -n "$reason" ]] || reason="Locked with grove on $(date +%Y-%m-%d)"
+    git --git-dir="$git_dir" worktree lock --reason "$reason" "$wt_path" 2>/dev/null ||
+      error_exit "GIT_ERROR" "could not lock '$wt_path' (the primary checkout cannot be locked)" 4
+    REPLY="$reason"
+  elif [[ "$action" == unlock && "$locked" == true ]]; then
+    git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null ||
+      error_exit "GIT_ERROR" "could not unlock '$wt_path'" 4
+    REPLY=""
+  fi
+  # Locking a locked worktree (or unlocking an unlocked one) changes nothing and succeeds.
+  [[ "$action" == lock ]] && locked=true || locked=false
+
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    local je_repo je_branch je_path je_reason
+    json_escape "$REPLY"; je_reason="$REPLY"
+    json_escape "$repo"; je_repo="$REPLY"
+    json_escape "$branch"; je_branch="$REPLY"
+    json_escape "$wt_path"; je_path="$REPLY"
+    format_json "{\"success\": true, \"repo\": \"$je_repo\", \"branch\": \"$je_branch\", \"path\": \"$je_path\", \"locked\": $locked, \"lock_reason\": \"$je_reason\"}"
+  elif [[ "$locked" == true ]]; then
+    ok "Locked ${C_CYAN}$wt_path${C_RESET}${REPLY:+ ($REPLY)}"
+  else
+    ok "Unlocked ${C_CYAN}$wt_path${C_RESET}"
+  fi
 }
 
 # Registration indexes Git's existing common directory without changing its config or files.
@@ -7765,6 +7840,13 @@ _display_worktree() {
     fi
   fi
 
+  # Git's worktree lock (`grove lock`): removal is refused until it is unlocked.
+  local locked=false lock_reason=""
+  if worktree_lock_reason "$(git_dir_for "$repo")" "$wt_path"; then
+    locked=true
+    lock_reason="$REPLY"
+  fi
+
   # Calculate health score
   local health_result; health_result="$(calculate_health_score "$wt_path")"
   local health_grade="${health_result%%|*}"
@@ -7825,6 +7907,8 @@ _display_worktree() {
     json_item+="\"ahead\": $ahead_json, "
     json_item+="\"behind\": $behind_json, "
     json_item+="\"mismatch\": $mismatch, "
+    json_escape "$lock_reason"
+    json_item+="\"locked\": $locked, \"lock_reason\": \"$REPLY\", "
     json_item+="\"health_grade\": \"$health_grade\", "
     json_item+="\"health_score\": $health_score, "
     # New fields for Phase 2/3
@@ -7857,6 +7941,7 @@ _display_worktree() {
     fi
     print -r -- "    ${C_DIM}url${C_RESET}     ${C_BLUE}$url${C_RESET}"
     print -r -- "    ${C_DIM}cd${C_RESET}      ${C_DIM}cd ${(q)wt_path}${C_RESET}"
+    [[ "$locked" == true ]] && print -r -- "    ${C_DIM}locked${C_RESET}  ${C_YELLOW}yes${C_RESET}${lock_reason:+ ${C_DIM}($lock_reason)${C_RESET}}"
     if [[ "$mismatch" == true ]]; then
       print -r -- "    ${C_RED}MISMATCH${C_RESET} Directory name doesn't match branch!"
       print -r -- "      ${C_DIM}Expected:${C_RESET} ${expected_slug}"
@@ -12989,13 +13074,14 @@ bundled_removal_check() { python3 -I - "$@" <<'GROVE_PYTHON_HELPER'
     wt-removal-check [dir]        exit 0 clear · exit 1 blocked · exit 2 could not
                                   tell (treat as blocked), reasons on stdout
 
-Three questions, answered from git and the lease file alone; nothing is
+Four questions, answered from git and the lease file alone; nothing is
 recorded anywhere:
 
   1. uncommitted changes — staged, modified, untracked or ignored files
   2. commits no remote has — or, in a repository with no remote, commits
      that only this branch has
   3. a live agent session — see `wt-lease`
+  4. a worktree lock — `grove lock` or `git worktree lock`
 
 An unanswered check blocks automated removal. A clear result covers local
 observations and remote-tracking refs, not a fresh network fetch.
@@ -13134,6 +13220,15 @@ def assess(directory):
                 pass
         return "Git locks exist: " + ", ".join(found) if found else None
     check("git_lock", "Git locks", locks)
+    def worktree_lock():
+        # `grove lock` / `git worktree lock`: the owner asked for this worktree never to be removed.
+        admin = Path(git(directory, "rev-parse", "--absolute-git-dir").strip())
+        try:
+            reason = (admin / "locked").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+        return "Locked" + (f" ({reason})" if reason else "") + "; unlock it first (grove unlock <repo> <branch>, or git worktree unlock)"
+    check("worktree_lock", "Worktree lock", worktree_lock)
     check("uncommitted", "Uncommitted work", lambda: "\n".join(listing(uncommitted(directory), indent="")))
     check("unsaved_commits", "Commit coverage in local remote-tracking refs", lambda: "\n".join(listing(unsaved_commits(directory), indent="")))
     check("lease", "Live agent lease", lambda: live_lease(directory))
@@ -13336,6 +13431,8 @@ usage() {
   print -r -- "  ${C_GREEN}rm${C_RESET}       ${C_DIM}<repo> [branch]${C_RESET}            Remove worktree"
   print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without removing"
   print -r -- "  ${C_GREEN}move${C_RESET}     ${C_DIM}<repo> <branch> <new-name>${C_RESET}  Rename/move worktree"
+  print -r -- "  ${C_GREEN}lock${C_RESET}     ${C_DIM}<repo> <branch> [reason]${C_RESET}   Lock a worktree so nothing removes it"
+  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}<repo> <branch>${C_RESET}            Unlock it again"
   print -r -- "  ${C_GREEN}ls${C_RESET}       ${C_DIM}<repo>${C_RESET}                     List worktrees"
   print -r -- "  ${C_GREEN}repos${C_RESET}                               List all repositories"
   print -r -- "  ${C_GREEN}register${C_RESET} ${C_DIM}<path>${C_RESET}                     Register an existing Git repository"
@@ -13396,7 +13493,7 @@ usage() {
   print -r -- "  ${C_GREEN}upgrade${C_RESET}                             Self-update grove to latest version"
   print -r -- "  ${C_GREEN}report${C_RESET}   ${C_DIM}<repo> [--output <file>]${C_RESET}  Generate markdown status report"
   print -r -- "  ${C_GREEN}cleanup-herd${C_RESET}                        Remove orphaned Herd nginx configs"
-  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}[repo]${C_RESET}                    Remove stale git lock files"
+  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}[repo]${C_RESET}                    Remove stale git lock files (no branch given)"
   print -r -- "  ${C_GREEN}share-deps${C_RESET} ${C_DIM}[enable|disable|status]${C_RESET} Share vendor/node_modules"
   print -r -- ""
   print -r -- "${C_BOLD}SERVICE MANAGEMENT${C_RESET} ${C_DIM}(optional - for Laravel queue/scheduler management)${C_RESET}"
@@ -13714,7 +13811,8 @@ main() {
     templates)    cmd_templates "$@" ;;
     doctor)       cmd_doctor "$@" ;;
     cleanup-herd) cmd_cleanup_herd "$@" ;;
-    unlock)       cmd_unlock "$@" ;;
+    lock)         cmd_lock "$@" ;;
+    unlock)       if (( $# >= 2 )); then cmd_unlock_worktree "$@"; else cmd_unlock "$@"; fi ;;
     fresh)        cmd_fresh "$@" ;;
     migrate)      cmd_migrate "$@" ;;
     restructure)  cmd_restructure "$@" ;;

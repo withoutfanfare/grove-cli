@@ -4,13 +4,14 @@
     wt-removal-check [dir]        exit 0 clear · exit 1 blocked · exit 2 could not
                                   tell (treat as blocked), reasons on stdout
 
-Three questions, answered from git and the lease file alone; nothing is
+Four questions, answered from git and the lease file alone; nothing is
 recorded anywhere:
 
   1. uncommitted changes — staged, modified, untracked or ignored files
   2. commits no remote has — or, in a repository with no remote, commits
      that only this branch has
   3. a live agent session — see `wt-lease`
+  4. a worktree lock — `grove lock` or `git worktree lock`
 
 An unanswered check blocks automated removal. A clear result covers local
 observations and remote-tracking refs, not a fresh network fetch.
@@ -149,6 +150,15 @@ def assess(directory):
                 pass
         return "Git locks exist: " + ", ".join(found) if found else None
     check("git_lock", "Git locks", locks)
+    def worktree_lock():
+        # `grove lock` / `git worktree lock`: the owner asked for this worktree never to be removed.
+        admin = Path(git(directory, "rev-parse", "--absolute-git-dir").strip())
+        try:
+            reason = (admin / "locked").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+        return "Locked" + (f" ({reason})" if reason else "") + "; unlock it first (grove unlock <repo> <branch>, or git worktree unlock)"
+    check("worktree_lock", "Worktree lock", worktree_lock)
     check("uncommitted", "Uncommitted work", lambda: "\n".join(listing(uncommitted(directory), indent="")))
     check("unsaved_commits", "Commit coverage in local remote-tracking refs", lambda: "\n".join(listing(unsaved_commits(directory), indent="")))
     check("lease", "Live agent lease", lambda: live_lease(directory))

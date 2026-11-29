@@ -396,6 +396,10 @@ cmd_rm() {
   if [[ -d "$wt_path/.git" && "${git_dir:A}" == "${wt_path:A}/.git" ]]; then
     error_exit "WORKTREE_IN_USE" "cannot remove the repository's primary checkout" 6
   fi
+  # A lock is the owner saying "never remove this". No flag lifts it: unlock first.
+  if worktree_lock_reason "$git_dir" "$wt_path"; then
+    error_exit "WORKTREE_LOCKED" "worktree is locked${REPLY:+ ($REPLY)}; run 'grove unlock $repo ${branch:-<branch>}' first if you really mean to remove it" 6
+  fi
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
   # Only a requested drop depends on the database. When it cannot be identified,
   # remove the worktree but never back up or drop a guessed name.
@@ -511,14 +515,6 @@ cmd_rm() {
     # does not abort the script under 'set -e' (a plain assignment would).
     remove_status=0
     remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
-    # A worktree locked by another tool (e.g. Supacode) refuses a single --force.
-    # With -f the user has asked to remove it regardless, so unlock and retry.
-    if (( remove_status != 0 )) && [[ "$remove_output" == *"locked working tree"* ]]; then
-      warn "Worktree is locked - unlocking and retrying..."
-      git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null || true
-      remove_status=0
-      remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
-    fi
     if (( remove_status != 0 )); then
       # Handle "Directory not empty" caused by untracked files left in the worktree directory
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
@@ -742,6 +738,55 @@ cmd_move() {
   print -r -- "  ${C_DIM}Path:${C_RESET} ${C_CYAN}$new_wt_path${C_RESET}"
   print -r -- "  ${C_DIM}URL:${C_RESET}  ${C_CYAN}$new_url${C_RESET}"
   print -r -- ""
+}
+
+# cmd_lock / cmd_unlock — Mark a worktree so nothing removes it by mistake
+#
+# Uses Git's own worktree lock, so `grove rm` (any flags), Git's prune and other
+# worktree tools all refuse it until it is unlocked.
+cmd_lock() { _set_worktree_lock lock "$@"; }
+# `grove unlock <repo>` (no branch) still clears stale index.lock files: cmd_unlock.
+cmd_unlock_worktree() { _set_worktree_lock unlock "$@"; }
+
+_set_worktree_lock() {
+  local action="$1" repo="${2:-}" branch="${3:-}" reason="${4:-}"
+  [[ -n "$repo" && -n "$branch" ]] ||
+    error_exit "INVALID_INPUT" "Usage: grove lock <repo> <branch> [reason] | grove unlock <repo> <branch>" 2
+  validate_name "$repo" "repository"
+  validate_name "$branch" "branch"
+  local git_dir wt_path locked=false
+  git_dir="$(git_dir_for "$repo")"
+  wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
+    error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+
+  if worktree_lock_reason "$git_dir" "$wt_path"; then
+    locked=true
+  fi
+  if [[ "$action" == lock && "$locked" == false ]]; then
+    [[ -n "$reason" ]] || reason="Locked with grove on $(date +%Y-%m-%d)"
+    git --git-dir="$git_dir" worktree lock --reason "$reason" "$wt_path" 2>/dev/null ||
+      error_exit "GIT_ERROR" "could not lock '$wt_path' (the primary checkout cannot be locked)" 4
+    REPLY="$reason"
+  elif [[ "$action" == unlock && "$locked" == true ]]; then
+    git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null ||
+      error_exit "GIT_ERROR" "could not unlock '$wt_path'" 4
+    REPLY=""
+  fi
+  # Locking a locked worktree (or unlocking an unlocked one) changes nothing and succeeds.
+  [[ "$action" == lock ]] && locked=true || locked=false
+
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    local je_repo je_branch je_path je_reason
+    json_escape "$REPLY"; je_reason="$REPLY"
+    json_escape "$repo"; je_repo="$REPLY"
+    json_escape "$branch"; je_branch="$REPLY"
+    json_escape "$wt_path"; je_path="$REPLY"
+    format_json "{\"success\": true, \"repo\": \"$je_repo\", \"branch\": \"$je_branch\", \"path\": \"$je_path\", \"locked\": $locked, \"lock_reason\": \"$je_reason\"}"
+  elif [[ "$locked" == true ]]; then
+    ok "Locked ${C_CYAN}$wt_path${C_RESET}${REPLY:+ ($REPLY)}"
+  else
+    ok "Unlocked ${C_CYAN}$wt_path${C_RESET}"
+  fi
 }
 
 # Registration indexes Git's existing common directory without changing its config or files.

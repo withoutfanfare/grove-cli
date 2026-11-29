@@ -97,6 +97,13 @@ _display_worktree() {
     fi
   fi
 
+  # Git's worktree lock (`grove lock`): removal is refused until it is unlocked.
+  local locked=false lock_reason=""
+  if worktree_lock_reason "$(git_dir_for "$repo")" "$wt_path"; then
+    locked=true
+    lock_reason="$REPLY"
+  fi
+
   # Calculate health score
   local health_result; health_result="$(calculate_health_score "$wt_path")"
   local health_grade="${health_result%%|*}"
@@ -157,6 +164,8 @@ _display_worktree() {
     json_item+="\"ahead\": $ahead_json, "
     json_item+="\"behind\": $behind_json, "
     json_item+="\"mismatch\": $mismatch, "
+    json_escape "$lock_reason"
+    json_item+="\"locked\": $locked, \"lock_reason\": \"$REPLY\", "
     json_item+="\"health_grade\": \"$health_grade\", "
     json_item+="\"health_score\": $health_score, "
     # New fields for Phase 2/3
@@ -189,6 +198,7 @@ _display_worktree() {
     fi
     print -r -- "    ${C_DIM}url${C_RESET}     ${C_BLUE}$url${C_RESET}"
     print -r -- "    ${C_DIM}cd${C_RESET}      ${C_DIM}cd ${(q)wt_path}${C_RESET}"
+    [[ "$locked" == true ]] && print -r -- "    ${C_DIM}locked${C_RESET}  ${C_YELLOW}yes${C_RESET}${lock_reason:+ ${C_DIM}($lock_reason)${C_RESET}}"
     if [[ "$mismatch" == true ]]; then
       print -r -- "    ${C_RED}MISMATCH${C_RESET} Directory name doesn't match branch!"
       print -r -- "      ${C_DIM}Expected:${C_RESET} ${expected_slug}"

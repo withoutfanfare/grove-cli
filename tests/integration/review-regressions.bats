@@ -497,7 +497,7 @@ add_protected_worktree() {
   git --git-dir="$HERD_ROOT/demo.git" worktree lock "$HERD_ROOT/demo-worktrees/staging"
   grove_run rm demo staging --allow-protected --json
   assert_json_error
-  [[ "$output" == *GIT_ERROR* ]]
+  [[ "$output" == *WORKTREE_LOCKED* ]]
   [ -d "$HERD_ROOT/demo-worktrees/staging" ]
 }
 

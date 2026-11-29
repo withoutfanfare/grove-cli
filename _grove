@@ -145,7 +145,8 @@ _grove() {
     'report:Generate markdown status report'
     'doctor:Check system requirements'
     'cleanup-herd:Remove orphaned Herd nginx configs'
-    'unlock:Remove stale git lock files'
+    'lock:Lock a worktree so nothing removes it'
+    'unlock:Unlock a worktree, or remove stale git lock files'
     'repair:Fix worktree issues'
     'upgrade:Self-update to latest version'
     'version:Show version information'
@@ -197,10 +198,16 @@ _grove() {
             '2:branch:' \
             '3:base branch:'
           ;;
-        rm)
+        rm|unlock)
           _arguments \
             '1:repository:_grove_repos' \
             '2:branch:{ _grove_branches $line[1] }'
+          ;;
+        lock)
+          _arguments \
+            '1:repository:_grove_repos' \
+            '2:branch:{ _grove_branches $line[1] }' \
+            '3:reason:'
           ;;
         move)
           _arguments \
@@ -258,9 +265,6 @@ _grove() {
           _arguments \
             '1:repository:_grove_repos' \
             '--recovery[Enable recovery mode for corrupted worktrees]'
-          ;;
-        unlock)
-          _arguments '1:repository:_grove_repos'
           ;;
         setup)
           # No arguments - interactive wizard

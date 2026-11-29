@@ -327,11 +327,15 @@ dim()  { [[ "$QUIET" == true ]] || print -r -- "${C_DIM}$*${C_RESET}" >&2; }
 
 # Output structured error JSON and exit
 # Usage: die_json "ERROR_CODE" "Human readable message" [exit_code]
-# Error codes: INVALID_INPUT, INVALID_BRANCH, INVALID_REPO (exit 2)
-#              REPO_NOT_FOUND, BRANCH_NOT_FOUND, WORKTREE_NOT_FOUND (exit 3)
-#              GIT_ERROR, WORKTREE_EXISTS, PROTECTED_BRANCH (exit 4)
-#              DB_ERROR, HOOK_FAILED, IO_ERROR (exit 5)
+# Error codes: ERROR (exit 1) - generic, from die() in --json mode
+#              INVALID_INPUT, INVALID_BRANCH, INVALID_REPO (exit 2)
+#              REPO_NOT_FOUND, BRANCH_NOT_FOUND, WORKTREE_NOT_FOUND, REPO_EXISTS (exit 3)
+#              GIT_ERROR, WORKTREE_EXISTS, PROTECTED_BRANCH, SITE_IN_USE, DATABASE_IN_USE (exit 4)
+#              HOOK_FAILED, IO_ERROR, COMMAND_FAILED, DATABASE_UNKNOWN, DATABASE_UNSAFE (exit 5)
 #              REMOVAL_BLOCKED (exit 6) - the removal gate found unsaved work or a live session
+#              WORKTREE_LOCKED (exit 6) - the worktree is locked (grove lock); unlock it first
+#              WORKTREE_IN_USE (exit 6) - the primary checkout, or the worktree the live site uses
+#              (grove fetch exits 1 with GIT_ERROR when the fetch fails)
 die_json() {
   local code="$1"
   local message="$2"

@@ -253,6 +253,32 @@ resolve_detached_worktree_path() {
   return 1
 }
 
+# worktree_lock_reason — Succeed when Git has the worktree locked; REPLY holds the reason
+#
+# The lock is Git's own (`git worktree lock`), so `grove lock`, Git, Codex and
+# other worktree tools all see the same thing. Read from the repository, not the
+# folder, so a locked worktree whose folder is offline still reads as locked.
+worktree_lock_reason() {
+  local git_dir="$1" target="${2:A}" line wt=""
+  REPLY=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt="${line#worktree }" ;;
+      locked|"locked "*)
+        if [[ "${wt:A}" == "$target" ]]; then
+          REPLY="${${line#locked}# }"
+          # Git quotes a reason holding quotes or backslashes ("{\"owner\":…}"); show it plainly.
+          if [[ "$REPLY" == \"*\" ]]; then
+            REPLY="${${REPLY:1:-1}//\\\"/\"}"
+            REPLY="${REPLY//\\\\/\\}"
+          fi
+          return 0
+        fi ;;
+    esac
+  done < <(git --git-dir="$git_dir" worktree list --porcelain 2>/dev/null)
+  return 1
+}
+
 # detect_current_worktree — Auto-detect repo and branch from cwd (sets DETECTED_REPO/BRANCH)
 detect_current_worktree() {
   DETECTED_REPO=""

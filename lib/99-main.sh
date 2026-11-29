@@ -17,6 +17,8 @@ usage() {
   print -r -- "  ${C_GREEN}rm${C_RESET}       ${C_DIM}<repo> [branch]${C_RESET}            Remove worktree"
   print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without removing"
   print -r -- "  ${C_GREEN}move${C_RESET}     ${C_DIM}<repo> <branch> <new-name>${C_RESET}  Rename/move worktree"
+  print -r -- "  ${C_GREEN}lock${C_RESET}     ${C_DIM}<repo> <branch> [reason]${C_RESET}   Lock a worktree so nothing removes it"
+  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}<repo> <branch>${C_RESET}            Unlock it again"
   print -r -- "  ${C_GREEN}ls${C_RESET}       ${C_DIM}<repo>${C_RESET}                     List worktrees"
   print -r -- "  ${C_GREEN}repos${C_RESET}                               List all repositories"
   print -r -- "  ${C_GREEN}register${C_RESET} ${C_DIM}<path>${C_RESET}                     Register an existing Git repository"
@@ -77,7 +79,7 @@ usage() {
   print -r -- "  ${C_GREEN}upgrade${C_RESET}                             Self-update grove to latest version"
   print -r -- "  ${C_GREEN}report${C_RESET}   ${C_DIM}<repo> [--output <file>]${C_RESET}  Generate markdown status report"
   print -r -- "  ${C_GREEN}cleanup-herd${C_RESET}                        Remove orphaned Herd nginx configs"
-  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}[repo]${C_RESET}                    Remove stale git lock files"
+  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}[repo]${C_RESET}                    Remove stale git lock files (no branch given)"
   print -r -- "  ${C_GREEN}share-deps${C_RESET} ${C_DIM}[enable|disable|status]${C_RESET} Share vendor/node_modules"
   print -r -- ""
   print -r -- "${C_BOLD}SERVICE MANAGEMENT${C_RESET} ${C_DIM}(optional - for Laravel queue/scheduler management)${C_RESET}"
@@ -395,7 +397,8 @@ main() {
     templates)    cmd_templates "$@" ;;
     doctor)       cmd_doctor "$@" ;;
     cleanup-herd) cmd_cleanup_herd "$@" ;;
-    unlock)       cmd_unlock "$@" ;;
+    lock)         cmd_lock "$@" ;;
+    unlock)       if (( $# >= 2 )); then cmd_unlock_worktree "$@"; else cmd_unlock "$@"; fi ;;
     fresh)        cmd_fresh "$@" ;;
     migrate)      cmd_migrate "$@" ;;
     restructure)  cmd_restructure "$@" ;;

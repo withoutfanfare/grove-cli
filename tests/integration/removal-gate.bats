@@ -424,3 +424,59 @@ GATE
   [ "$status" -eq 0 ]
   [ "$output" = bundled_removal_check ]
 }
+
+# ============================================================================
+# Locked worktrees: `grove lock` means "never remove this", whatever the flags
+# ============================================================================
+
+run_rm_fns() {
+  run env GROVE_REMOVAL_CHECK_BIN="$STUB_BIN/wt-removal-check" zsh -c "
+    source '$RM_FNS'
+    git_dir_for() { print -r -- '$GIT_DIR_FIXTURE'; }
+    resolve_worktree_path() { print -r -- '$WT_FIXTURE'; }
+    $1
+  "
+}
+
+@test "cmd_rm: a locked worktree is refused even with -f and a clear gate" {
+  setup_cmd_rm_harness
+  stub_gate 0 ""
+  git --git-dir="$GIT_DIR_FIXTURE" worktree lock --reason "Gift Aid work in progress" "$WT_FIXTURE"
+
+  run_cmd_rm "FORCE=true"
+
+  [ "$status" -eq 6 ]
+  [[ "$output" == *WORKTREE_LOCKED* && "$output" == *"Gift Aid work in progress"* && "$output" == *"grove unlock"* ]]
+  [[ "$output" != *"HOOK:pre-rm"* ]]
+  [ -d "$WT_FIXTURE" ]
+}
+
+@test "lock records its reason and unlock lets removal through again" {
+  setup_cmd_rm_harness
+  stub_gate 0 ""
+
+  run_rm_fns "cmd_lock app feature/login 'Events still to finish'"
+  [ "$status" -eq 0 ]
+  git --git-dir="$GIT_DIR_FIXTURE" worktree list --porcelain | grep -Fx "locked Events still to finish"
+  run_rm_fns "worktree_lock_reason '$GIT_DIR_FIXTURE' '$WT_FIXTURE' && print -r -- \"reason=\$REPLY\""
+  [ "$output" = "reason=Events still to finish" ]
+
+  run_rm_fns "cmd_unlock_worktree app feature/login"
+  [ "$status" -eq 0 ]
+  ! git --git-dir="$GIT_DIR_FIXTURE" worktree list --porcelain | grep -q '^locked'
+
+  run_cmd_rm "FORCE=false"
+  [ "$status" -eq 0 ]
+  [ ! -d "$WT_FIXTURE" ]
+}
+
+@test "bundled removal check reports a locked worktree as blocked, with its reason" {
+  setup_cmd_rm_harness
+  git --git-dir="$GIT_DIR_FIXTURE" update-ref refs/remotes/origin/feature/login "$(git -C "$WT_FIXTURE" rev-parse HEAD)"
+  run "$GROVE_ROOT/tools/wt-removal-check" "$WT_FIXTURE"
+  [ "$status" -eq 0 ]
+  git --git-dir="$GIT_DIR_FIXTURE" worktree lock --reason "Events" "$WT_FIXTURE"
+  run "$GROVE_ROOT/tools/wt-removal-check" "$WT_FIXTURE"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Locked"*"Events"* ]]
+}

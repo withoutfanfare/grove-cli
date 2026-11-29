@@ -297,9 +297,9 @@ make_bare_with_worktree() {
   [[ "$output" == *'"branch_deleted": false'* ]]
 }
 
-# A worktree locked by another tool (e.g. Supacode) refuses a single --force.
-# With -f, cmd_rm must unlock and retry rather than abort.
-@test "cmd_rm: -f unlocks and removes a locked worktree" {
+# A lock (grove lock, git worktree lock, or another tool such as Supacode) means
+# "do not remove this". -f must not quietly unlock it; `grove unlock` comes first.
+@test "cmd_rm: -f refuses a locked worktree and leaves it locked" {
   local git_dir="$TEST_TEMP_DIR/app4.git"
   local wt_path="$TEST_TEMP_DIR/Herd/app4-worktrees/feature-locked"
   make_bare_with_worktree "$git_dir" "$wt_path" "feature/locked"
@@ -320,8 +320,10 @@ make_bare_with_worktree() {
     FORCE=true DELETE_BRANCH=false DROP_DB=false
     cmd_rm 'app4' 'feature/locked'
   "
-  [ "$status" -eq 0 ]
-  [ ! -d "$wt_path" ]
+  [ "$status" -eq 6 ]
+  [[ "$output" == *WORKTREE_LOCKED* ]]
+  [ -d "$wt_path" ]
+  git --git-dir="$git_dir" worktree list --porcelain | grep -q '^locked'
 }
 
 @test "restructure refuses to move a worktree selected by the live site" {
