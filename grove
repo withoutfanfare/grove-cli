@@ -5332,6 +5332,9 @@ cmd_rm() {
     wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
       error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
   fi
+  if [[ -d "$wt_path/.git" && "${git_dir:A}" == "${wt_path:A}/.git" ]]; then
+    error_exit "WORKTREE_IN_USE" "cannot remove the repository's primary checkout" 6
+  fi
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
   # Only a requested drop depends on the database. When it cannot be identified,
   # remove the worktree but never back up or drop a guessed name.
@@ -5556,6 +5559,9 @@ cmd_move() {
   load_repo_config "$git_dir"
   local wt_path; wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
     error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+  if [[ -d "$wt_path/.git" && "${git_dir:A}" == "${wt_path:A}/.git" ]]; then
+    error_exit "WORKTREE_IN_USE" "cannot move the repository's primary checkout" 6
+  fi
   local wt_parent="${wt_path:h}"
   local old_site_name="${wt_path:t}"
   local new_wt_path="$wt_parent/$new_name"
@@ -5677,6 +5683,37 @@ cmd_move() {
   print -r -- "  ${C_DIM}Path:${C_RESET} ${C_CYAN}$new_wt_path${C_RESET}"
   print -r -- "  ${C_DIM}URL:${C_RESET}  ${C_CYAN}$new_url${C_RESET}"
   print -r -- ""
+}
+
+# Registration indexes Git's existing common directory without changing its config or files.
+cmd_register() {
+  [[ $# -eq 1 && -d "$1" ]] || error_exit "INVALID_INPUT" "Usage: grove register <repository folder>" 2
+  local folder="${1:A}" common top repo registry
+  common="$(git -C "$folder" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+    error_exit "INVALID_INPUT" "the folder is not a Git repository" 2
+  common="${common:A}"
+  if [[ "$(git -C "$folder" rev-parse --is-bare-repository)" == true ]]; then
+    [[ "$folder" == "$common" ]] || error_exit "INVALID_INPUT" "select the bare repository root" 2
+  else
+    top="$(git -C "$folder" rev-parse --show-toplevel 2>/dev/null)" || error_exit "INVALID_INPUT" "select the repository root" 2
+    [[ "$folder" == "${top:A}" ]] || error_exit "INVALID_INPUT" "select the repository root" 2
+  fi
+  if [[ "${common:t}" == .git ]]; then repo="${common:h:t}"; else repo="${${common:t}%.git}"; fi
+  validate_name "$repo" "repository"
+  registry="$(git_dir_for "$repo")"
+  mkdir -p "$HERD_ROOT" || error_exit "IO_ERROR" "cannot open the repository registry" 5
+  if [[ ! "$registry" -ef "$common" ]]; then
+    # os.symlink fails atomically for any existing entry, including a directory.
+    python3 -I -c 'import os, sys; os.symlink(sys.argv[1], sys.argv[2])' "$common" "$registry" 2>/dev/null ||
+      [[ "$registry" -ef "$common" ]] || error_exit "REPO_EXISTS" "cannot register '$repo' at '$registry'; check for an existing entry" 3
+  fi
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    json_escape "$repo"; local name_json="$REPLY"
+    json_escape "$common"
+    format_json "{\"success\":true,\"repo\":\"$name_json\",\"path\":\"$REPLY\"}"
+  else
+    ok "Registered $repo"
+  fi
 }
 
 # cmd_clone — Clone a repository as a bare repo and optionally create an initial worktree
@@ -13163,6 +13200,7 @@ usage() {
   print -r -- "  ${C_GREEN}move${C_RESET}     ${C_DIM}<repo> <branch> <new-name>${C_RESET}  Rename/move worktree"
   print -r -- "  ${C_GREEN}ls${C_RESET}       ${C_DIM}<repo>${C_RESET}                     List worktrees"
   print -r -- "  ${C_GREEN}repos${C_RESET}                               List all repositories"
+  print -r -- "  ${C_GREEN}register${C_RESET} ${C_DIM}<path>${C_RESET}                     Register an existing Git repository"
   print -r -- "  ${C_GREEN}clone${C_RESET}    ${C_DIM}<url> [name] [branch]${C_RESET}      Clone as bare repo"
   print -r -- ""
   print -r -- "${C_BOLD}GIT COMMANDS${C_RESET} ${C_DIM}(auto-detect repo/branch when run from worktree)${C_RESET}"
@@ -13527,6 +13565,7 @@ main() {
     pull)         cmd_pull "$@" ;;
     pull-all)     cmd_pull_all "$@" ;;
     sync)         cmd_sync "$@" ;;
+    register)     cmd_register "$@" ;;
     clone)        cmd_clone "$@" ;;
     code)         cmd_code "$@" ;;
     open)         cmd_open "$@" ;;

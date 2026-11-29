@@ -112,6 +112,7 @@ _grove() {
     'restructure:Migrate worktrees to nested layout'
     'ls:List worktrees for a repository'
     'repos:List all repositories'
+    'register:Register an existing Git repository'
     'clone:Clone a repository as bare repo'
     'status:Show status of all worktrees'
     'health:Show health scores for worktrees'
@@ -225,6 +226,9 @@ _grove() {
           _arguments \
             '1:repository:_grove_repos' \
             '*:command:_command_names'
+          ;;
+        register)
+          _directories
           ;;
         clone)
           _arguments \

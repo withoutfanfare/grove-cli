@@ -19,6 +19,7 @@ usage() {
   print -r -- "  ${C_GREEN}move${C_RESET}     ${C_DIM}<repo> <branch> <new-name>${C_RESET}  Rename/move worktree"
   print -r -- "  ${C_GREEN}ls${C_RESET}       ${C_DIM}<repo>${C_RESET}                     List worktrees"
   print -r -- "  ${C_GREEN}repos${C_RESET}                               List all repositories"
+  print -r -- "  ${C_GREEN}register${C_RESET} ${C_DIM}<path>${C_RESET}                     Register an existing Git repository"
   print -r -- "  ${C_GREEN}clone${C_RESET}    ${C_DIM}<url> [name] [branch]${C_RESET}      Clone as bare repo"
   print -r -- ""
   print -r -- "${C_BOLD}GIT COMMANDS${C_RESET} ${C_DIM}(auto-detect repo/branch when run from worktree)${C_RESET}"
@@ -383,6 +384,7 @@ main() {
     pull)         cmd_pull "$@" ;;
     pull-all)     cmd_pull_all "$@" ;;
     sync)         cmd_sync "$@" ;;
+    register)     cmd_register "$@" ;;
     clone)        cmd_clone "$@" ;;
     code)         cmd_code "$@" ;;
     open)         cmd_open "$@" ;;

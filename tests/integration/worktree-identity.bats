@@ -34,3 +34,23 @@ identity() {
   [ -z "$output" ]
 }
 
+@test "H08 register indexes normal and bare repositories, is idempotent and refuses collisions" {
+  git init -q -b main "$TEST_TEMP_DIR/normal"
+  git -C "$TEST_TEMP_DIR/normal" commit --allow-empty -qm seed
+  git init --bare -q "$TEST_TEMP_DIR/bare.git"
+  mkdir "$TEST_TEMP_DIR/normal/sub"
+  for repo in normal bare.git normal; do
+    run "$GROVE_ROOT/grove" register "$TEST_TEMP_DIR/$repo"
+    [ "$status" -eq 0 ]
+  done
+  [ -e "$HERD_ROOT/normal.git/HEAD" ]
+  git --git-dir="$HERD_ROOT/normal.git" worktree list --porcelain | grep -F "$TEST_TEMP_DIR/normal"
+  [ "$HERD_ROOT/bare.git/HEAD" -ef "$TEST_TEMP_DIR/bare.git/HEAD" ]
+  git init -q "$TEST_TEMP_DIR/other/normal"
+  run "$GROVE_ROOT/grove" register "$TEST_TEMP_DIR/other/normal"
+  [ "$status" -ne 0 ]
+  [ "$HERD_ROOT/normal.git/HEAD" -ef "$TEST_TEMP_DIR/normal/.git/HEAD" ]
+  run "$GROVE_ROOT/grove" register "$TEST_TEMP_DIR/normal/sub"
+  [ "$status" -ne 0 ]
+}
+

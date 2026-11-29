@@ -108,6 +108,14 @@ A few terms used below:
    grove add example-app staging
    ```
 
+   **Register an existing checkout or bare repository**
+
+   ```bash
+   grove register /path/to/example-app
+   ```
+
+   Select the repository root. Grove adds a link to its Git directory under `HERD_ROOT`, so the existing checkout stays in place. The same path can be registered again. A different repository using the same name is refused.
+
 3. **Jump in**
    ```bash
    cd "$(grove switch example-app staging)"
