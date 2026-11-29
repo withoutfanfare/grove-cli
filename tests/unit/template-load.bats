@@ -49,3 +49,9 @@ CONF
   [[ "$output" == *"DB=unset NPM=unset BUILD=unset"* ]]
   [ ! -e "$TEST_TEMP_DIR/pwned" ]
 }
+
+@test "template skips malformed variable names and still applies the next key" {
+  printf '%s\n' GROVE_SKIP_NO-DB=true GROVE_SKIP_NPM=true > "$GROVE_TEMPLATES_DIR/t.conf"
+  _load
+  [[ "$output" == *'NPM=true'* && "$output" != *'not valid'* ]]
+}

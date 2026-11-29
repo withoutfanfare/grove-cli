@@ -151,6 +151,10 @@ load_template() {
     local key="$1" value="$2"
     case "$key" in
       GROVE_SKIP_*)
+        if [[ ! "$key" =~ ^GROVE_SKIP_[A-Za-z0-9_]+$ ]]; then
+          warn "Invalid template variable name '$key' - skipping"
+          return 0
+        fi
         # Security: Only allow true/false values to prevent command injection
         if [[ "$value" != "true" && "$value" != "false" ]]; then
           warn "Invalid value for $key: '$value' (must be true or false) - skipping"
