@@ -655,3 +655,18 @@ GIT
   printf '%s\n' "$output" | grep '(2 worktrees)' | grep -q '?'
   [[ "$stderr" == *stuck*GROVE_STATUS_TIMEOUT* ]]
 }
+
+@test "removal preview explains disabled database management and skipped backups" {
+  add_worktree feature/live feature-live
+  local sidecar
+  sidecar=$(git -C "$HERD_ROOT/demo-worktrees/feature-live" rev-parse --git-path grove-database)
+  printf 'demo__feature_live\n' > "$sidecar"
+  GROVE_DB_CREATE=false grove_run removal-check demo feature/live --drop-db --json
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"]["database"]["will_drop"] is False'
+  for flag in --no-backup ''; do
+    GROVE_DB_BACKUP=false grove_run removal-check demo feature/live --drop-db ${flag:+"$flag"} --json
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"without a backup"* ]]
+  done
+}

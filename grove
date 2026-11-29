@@ -12697,7 +12697,20 @@ cmd_removal_check() {
   json_escape "$wt_path"; local jp="$REPLY"
   json_escape "$message"; local jm="$REPLY"
   json_escape "$db_name"; local jd="$REPLY"
-  if [[ "${DROP_DB:-false}" == true && "$database_state" == clear ]]; then database_message="Database '$db_name' has verified ownership; post-removal hooks will be asked to drop it"; fi
+  local will_drop=false
+  if [[ "$database_state" == clear && -n "$db_name" ]]; then
+    if [[ "$DB_CREATE" != true ]]; then
+      database_message="Database management is disabled. Grove's database hooks skip backup and deletion."
+    elif [[ "${DROP_DB:-false}" == true ]]; then
+      will_drop=true
+      database_message="Post-removal hooks will be asked to drop '$db_name'"
+      if [[ "${NO_BACKUP:-false}" == true || "$DB_BACKUP" != true ]]; then
+        database_message+=" without a backup"
+      else
+        database_message+=" after the backup hook"
+      fi
+    fi
+  fi
   json_escape "$site_message"; local js="$REPLY"
   json_escape "$protection_message"; local jprotection="$REPLY"
   json_escape "$database_message"; local jdatabase="$REPLY"
@@ -12706,7 +12719,7 @@ cmd_removal_check() {
   check_rows+=("{\"id\":\"database\",\"label\":\"Database identity and consequences\",\"state\":\"$database_state\",\"message\":\"$jdatabase\"}")
   local checks_json="[${(j:,:)check_rows}]"
   local checked_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  print -r -- "{\"success\":true,\"data\":{\"repo\":\"$jr\",\"branch\":\"$jb\",\"path\":\"$jp\",\"verdict\":\"$verdict\",\"checked_at\":\"$checked_at\",\"checks\":$checks_json,\"database\":{\"name\":\"$jd\",\"will_drop\":${DROP_DB:-false}}}}"
+  print -r -- "{\"success\":true,\"data\":{\"repo\":\"$jr\",\"branch\":\"$jb\",\"path\":\"$jp\",\"verdict\":\"$verdict\",\"checked_at\":\"$checked_at\",\"checks\":$checks_json,\"database\":{\"name\":\"$jd\",\"will_drop\":$will_drop}}}"
 }
 
 bundled_removal_check() { python3 -I - "$@" <<'GROVE_PYTHON_HELPER'
