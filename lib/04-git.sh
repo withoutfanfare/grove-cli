@@ -777,7 +777,7 @@ is_branch_stale() {
   fi
 }
 
-# collect_worktrees — Populate a named array with "path|branch" entries for all worktrees
+# collect_worktrees — Populate a named array with NUL-separated path and branch entries for all worktrees
 collect_worktrees() {
   local git_dir="$1"
   local _cw_target="$2"
@@ -790,8 +790,10 @@ collect_worktrees() {
 
   eval "${_cw_target}=()"
 
-  # Callback that appends "path|branch" to the target array
-  _collect_wt_cb() { eval "${_cw_target}+=(\"\$1|\$2\")"; }
+  _collect_wt_cb() {
+    local record="$1"$'\0'"$2"
+    eval "${_cw_target}+=(\"\$record\")"
+  }
 
   iterate_worktrees "$git_dir" _collect_wt_cb
 }
@@ -809,8 +811,8 @@ check_worktree_mismatches() {
 
   local wt_entry wt_path branch match_result expected_slug
   for wt_entry in "${_cwm_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
 
     match_result="$(check_branch_directory_match "$wt_path" "$branch" "$repo")"
     if [[ "$match_result" == mismatch\|* ]]; then

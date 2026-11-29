@@ -125,7 +125,7 @@ worktree_database_is_private() {
   local -a siblings=()
   collect_worktrees "$(git_dir_for "$repo")" siblings
   for entry in "${siblings[@]}"; do
-    other_path="${entry%%|*}"
+    other_path="${entry%%$'\0'*}"
     [[ "${other_path:A}" != "${wt_path:A}" ]] || continue
     if [[ ! -d "$other_path" ]]; then
       REPLY="worktree '$other_path' is registered but its folder is missing, so its database cannot be checked; restore it, or run 'grove prune $repo' if it is gone for good"

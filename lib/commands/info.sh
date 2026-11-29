@@ -236,7 +236,7 @@ cmd_ls() {
     local wt_entry="$1" idx="$2"
     # _display_worktree normalises the "(detached)" sentinel itself; head is
     # resolved there when needed, so we pass an empty head.
-    _display_worktree "$idx" "${wt_entry%%|*}" "${wt_entry##*|}" "" "$repo"
+    _display_worktree "$idx" "${wt_entry%%$'\0'*}" "${wt_entry#*$'\0'}" "" "$repo"
   }
 
   local -a _ls_rows=()
@@ -436,8 +436,8 @@ cmd_status() {
 
   local wt_entry
   for wt_entry in "${status_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
     _display_status_row "$wt_path" "$branch" "$repo" "$stale_threshold" "$inactive_days"
     [[ -n "$REPLY" ]] && json_items+=("$REPLY")
     [[ -n "$REPLY2" ]] && mismatches+=("$REPLY2")
@@ -555,8 +555,8 @@ cmd_branches() {
 
   local current_path="" current_branch="" wt_entry
   for wt_entry in "${br_worktrees[@]}"; do
-    current_path="${wt_entry%%|*}"
-    current_branch="${wt_entry##*|}"
+    current_path="${wt_entry%%$'\0'*}"
+    current_branch="${wt_entry#*$'\0'}"
     # Detached worktrees claim no branch — skip the "(detached)" sentinel so it
     # never shadows a real branch in the listing below.
     [[ "$current_branch" == "$GROVE_DETACHED_BRANCH" ]] && continue
@@ -570,7 +570,11 @@ cmd_branches() {
   local branches=()
 
   # Build associative array for local branches (for O(1) lookup when processing remotes)
-  typeset -A local_branches_map
+  typeset -A local_branches_map upstream_gone existing_refs
+  local ref upstream
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] && existing_refs[$ref]=1
+  done < <(git --git-dir="$git_dir" for-each-ref --format='%(refname)' refs/heads refs/remotes)
 
   # Declare loop variables outside loops to avoid zsh re-declaration output
   local has_worktree wt_path_for_branch sha last_commit ref_line branch
@@ -591,6 +595,12 @@ cmd_branches() {
     sha=""
     last_commit=""
 
+    upstream="${ref_line##*$'\t'}"
+    ref_line="${ref_line%$'\t'*}"
+    if [[ -n "$upstream" && -z "${existing_refs[$upstream]:-}" ]]; then
+      upstream_gone[$branch]=true
+    fi
+
     # Record this as a local branch for later lookup
     local_branches_map[$branch]=1
 
@@ -604,8 +614,8 @@ cmd_branches() {
     last_commit="${ref_line##*$'\t'}"
     [[ "$last_commit" =~ ^[0-9]+$ ]] || last_commit=""
 
-    branches+=("local|$branch|$has_worktree|$wt_path_for_branch|$sha|$last_commit")
-  done < <(git --git-dir="$git_dir" for-each-ref --format="$ref_format" refs/heads 2>/dev/null)
+    branches+=("local"$'\0'"$branch"$'\0'"$has_worktree"$'\0'"$wt_path_for_branch"$'\0'"$sha"$'\0'"$last_commit")
+  done < <(git --git-dir="$git_dir" for-each-ref --format="${ref_format}%09%(upstream)" refs/heads 2>/dev/null)
 
   # Remote branches (that don't have local tracking)
   while IFS= read -r ref_line; do
@@ -634,7 +644,7 @@ cmd_branches() {
     last_commit="${ref_line##*$'\t'}"
     [[ "$last_commit" =~ ^[0-9]+$ ]] || last_commit=""
 
-    branches+=("remote|$branch|$has_worktree|$wt_path_for_branch|$sha|$last_commit")
+    branches+=("remote"$'\0'"$branch"$'\0'"$has_worktree"$'\0'"$wt_path_for_branch"$'\0'"$sha"$'\0'"$last_commit")
   done < <(git --git-dir="$git_dir" for-each-ref --format="$ref_format" refs/remotes/origin 2>/dev/null)
 
   # JSON output
@@ -647,16 +657,16 @@ cmd_branches() {
     # Declare loop variables outside to avoid zsh re-declaration output
     local first=true type rest name has_wt wt_path _je_name _je_wt _je_sha
     for entry in "${branches[@]}"; do
-      type="${entry%%|*}"
-      rest="${entry#*|}"
-      name="${rest%%|*}"
-      rest="${rest#*|}"
-      has_wt="${rest%%|*}"
-      rest="${rest#*|}"
-      wt_path="${rest%%|*}"
-      rest="${rest#*|}"
-      sha="${rest%%|*}"
-      last_commit="${rest#*|}"
+      type="${entry%%$'\0'*}"
+      rest="${entry#*$'\0'}"
+      name="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      has_wt="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      wt_path="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      sha="${rest%%$'\0'*}"
+      last_commit="${rest#*$'\0'}"
 
       [[ "$first" == true ]] || json+=", "
       json_escape "$name"; _je_name="$REPLY"
@@ -664,6 +674,7 @@ cmd_branches() {
       json+="\"name\": \"$_je_name\", "
       json+="\"type\": \"$type\", "
       json+="\"has_worktree\": $has_wt, "
+      json+="\"upstream_gone\": ${upstream_gone[$name]:-false}, "
       if [[ "$has_wt" == true ]]; then
         json_escape "$wt_path"; _je_wt="$REPLY"
         json+="\"worktree_path\": \"$_je_wt\", "
@@ -690,15 +701,15 @@ cmd_branches() {
   print -r -- "  ${C_DIM}$(printf '%.0s─' {1..70})${C_RESET}"
 
   for entry in "${branches[@]}"; do
-    local type="${entry%%|*}"
-    local rest="${entry#*|}"
-    local name="${rest%%|*}"
-    rest="${rest#*|}"
-    local has_wt="${rest%%|*}"
-    rest="${rest#*|}"
-    local wt_path="${rest%%|*}"
-    rest="${rest#*|}"
-    local sha="${rest%%|*}"
+    local type="${entry%%$'\0'*}"
+    local rest="${entry#*$'\0'}"
+    local name="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local has_wt="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local wt_path="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local sha="${rest%%$'\0'*}"
 
     local name_display="${name:0:38}"
     local type_display="$type"
@@ -770,8 +781,8 @@ cmd_report() {
   local status_st status_count status_icon ahead behind upstream last_commit wt_entry
 
   for wt_entry in "${report_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
 
     total=$((total + 1))
 
@@ -1029,8 +1040,8 @@ cmd_health() {
   local result grade rest score issues severity issue wt_entry
 
   for wt_entry in "${health_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
     [[ -d "$wt_path" ]] || continue
 
     result="$(calculate_health_score "$wt_path")"
@@ -1058,7 +1069,7 @@ cmd_health() {
       critical_count=$((critical_count + 1))
     fi
 
-    worktree_health+=("$branch|$grade|$score|$issues")
+    worktree_health+=("$wt_path"$'\0'"$branch"$'\0'"$grade"$'\0'"$score"$'\0'"$issues")
 
     # Collect issues for JSON output
     if [[ -n "$issues" && "$issues" != "" ]]; then
@@ -1066,7 +1077,7 @@ cmd_health() {
       [[ "$grade" != "?" ]] && (( score < 60 )) && severity="critical"
       # zsh does not word-split unquoted parameters; split explicitly on commas
       for issue in ${(s:,:)issues}; do
-        all_issues+=("$severity|$branch|$issue")
+        all_issues+=("$wt_path"$'\0'"$severity"$'\0'"$branch"$'\0'"$issue")
       done
     fi
   done
@@ -1087,6 +1098,9 @@ cmd_health() {
     json+="\"repo\": \"$_je_repo\", "
     json+="\"overall_grade\": \"$avg_grade\", "
     json+="\"overall_score\": $avg_score, "
+    local score_json="$avg_score"
+    [[ "$avg_grade" == "?" ]] && score_json=null
+    json+="\"score\": $score_json, "
     json+="\"worktree_count\": $wt_count, "
 
     # Summary counts
@@ -1100,15 +1114,18 @@ cmd_health() {
     json+="\"issues\": ["
     local first_issue=true
     for issue_entry in "${all_issues[@]}"; do
-      local severity="${issue_entry%%|*}"
-      local rest="${issue_entry#*|}"
-      local wt_branch="${rest%%|*}"
-      local message="${rest#*|}"
+      local issue_path="${issue_entry%%$'\0'*}"
+      issue_entry="${issue_entry#*$'\0'}"
+      local severity="${issue_entry%%$'\0'*}"
+      local rest="${issue_entry#*$'\0'}"
+      local wt_branch="${rest%%$'\0'*}"
+      local message="${rest#*$'\0'}"
 
       [[ "$first_issue" == true ]] || json+=", "
       json_escape "$wt_branch"; local _je_wt="$REPLY"
       json_escape "$message"; local _je_msg="$REPLY"
-      json+="{\"severity\": \"$severity\", \"worktree\": \"$_je_wt\", \"message\": \"$_je_msg\"}"
+      json_escape "$issue_path"; local issue_path_json="$REPLY"
+      json+="{\"path\": \"$issue_path_json\", \"severity\": \"$severity\", \"worktree\": \"$_je_wt\", \"message\": \"$_je_msg\"}"
       first_issue=false
     done
     json+="], "
@@ -1117,16 +1134,19 @@ cmd_health() {
     json+="\"worktrees\": ["
     local first_wt=true
     for wt_entry in "${worktree_health[@]}"; do
-      local wt_branch="${wt_entry%%|*}"
-      local rest="${wt_entry#*|}"
-      local wt_grade="${rest%%|*}"
-      rest="${rest#*|}"
-      local wt_score="${rest%%|*}"
-      local wt_issues="${rest#*|}"
+      local health_path="${wt_entry%%$'\0'*}"
+      wt_entry="${wt_entry#*$'\0'}"
+      local wt_branch="${wt_entry%%$'\0'*}"
+      local rest="${wt_entry#*$'\0'}"
+      local wt_grade="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      local wt_score="${rest%%$'\0'*}"
+      local wt_issues="${rest#*$'\0'}"
 
       [[ "$first_wt" == true ]] || json+=", "
       json_escape "$wt_branch"; local _je_wt2="$REPLY"
-      json+="{\"branch\": \"$_je_wt2\", \"grade\": \"$wt_grade\", \"score\": $wt_score, \"issues\": ["
+      json_escape "$health_path"; local health_path_json="$REPLY"
+      json+="{\"path\": \"$health_path_json\", \"branch\": \"$_je_wt2\", \"grade\": \"$wt_grade\", \"score\": $wt_score, \"issues\": ["
 
       # Convert issues to array
       local first_wt_issue=true
@@ -1160,12 +1180,14 @@ cmd_health() {
   print -r -- "  ${C_DIM}$(printf '%.0s─' {1..70})${C_RESET}"
 
   for wt_entry in "${worktree_health[@]}"; do
-    local wt_branch="${wt_entry%%|*}"
-    local rest="${wt_entry#*|}"
-    local wt_grade="${rest%%|*}"
-    rest="${rest#*|}"
-    local wt_score="${rest%%|*}"
-    local wt_issues="${rest#*|}"
+    local health_path="${wt_entry%%$'\0'*}"
+    wt_entry="${wt_entry#*$'\0'}"
+    local wt_branch="${wt_entry%%$'\0'*}"
+    local rest="${wt_entry#*$'\0'}"
+    local wt_grade="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local wt_score="${rest%%$'\0'*}"
+    local wt_issues="${rest#*$'\0'}"
 
     format_grade "$wt_grade"
     local grade_colored="$REPLY"
@@ -1179,7 +1201,11 @@ cmd_health() {
   if (( wt_count > 0 )); then
     format_grade "$avg_grade"
     print -r -- ""
-    print -r -- "  ${C_BOLD}Average:${C_RESET} $REPLY (${avg_score}/100)"
+    if [[ "$avg_grade" == "?" ]]; then
+      print -r -- "  ${C_BOLD}Average:${C_RESET} unknown"
+    else
+      print -r -- "  ${C_BOLD}Average:${C_RESET} $REPLY (${avg_score}/100)"
+    fi
   fi
   print -r -- ""
 
@@ -1233,8 +1259,8 @@ cmd_health() {
         found=false
         # Reuse already-collected worktrees instead of calling git worktree list per database
         for wt_entry in "${health_worktrees[@]}"; do
-          hw_branch="${wt_entry##*|}"
-          wt_db="$(db_name_for "$repo" "$hw_branch" "${wt_entry%%|*}")" || {
+          hw_branch="${wt_entry#*$'\0'}"
+          wt_db="$(db_name_for "$repo" "$hw_branch" "${wt_entry%%$'\0'*}")" || {
             warn "Database identity unknown for $hw_branch"
             found=true
             break
@@ -1267,7 +1293,7 @@ cmd_health() {
   print -r -- "${C_BOLD}Environment Files${C_RESET}"
   local missing_env=0
   for wt_entry in "${health_worktrees[@]}"; do
-    local env_path="${wt_entry%%|*}"
+    local env_path="${wt_entry%%$'\0'*}"
     if [[ -f "$env_path/.env.example" && ! -f "$env_path/.env" ]]; then
       [[ $missing_env -eq 0 ]] && warn "Worktrees missing .env file:"
       print -r -- "  ${C_YELLOW}!${C_RESET} ${env_path##*/}"
@@ -1372,8 +1398,8 @@ cmd_dashboard() {
     # Collect worktree info for this repo
     local wt_info=()
     for wt_entry in "${dash_worktrees[@]}"; do
-      wt_path="${wt_entry%%|*}"
-      branch="${wt_entry##*|}"
+      wt_path="${wt_entry%%$'\0'*}"
+      branch="${wt_entry#*$'\0'}"
       [[ -d "$wt_path" ]] || continue
 
       # Process this worktree entry

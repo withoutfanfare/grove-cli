@@ -118,8 +118,8 @@ _build_all_for_repo() {
   local operations=()
   local wt_path wt_branch
   for wt_entry in "${worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    wt_branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    wt_branch="${wt_entry#*$'\0'}"
     if [[ -f "$wt_path/package.json" ]]; then
       parallel_op "$wt_branch" "$wt_path" "npm run build"
       operations+=("$REPLY")
@@ -239,8 +239,8 @@ _exec_all_for_repo() {
   local operations=()
   local wt_path wt_branch
   for wt_entry in "${worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    wt_branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    wt_branch="${wt_entry#*$'\0'}"
     parallel_op "$wt_branch" "$wt_path" "$cmd_str"
     operations+=("$REPLY")
   done

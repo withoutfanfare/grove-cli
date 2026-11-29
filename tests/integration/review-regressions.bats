@@ -719,3 +719,39 @@ GIT
   assert_json_error
   [[ "$output" == *INVALID_REPO* ]]
 }
+
+@test "branch and worktree records preserve pipes in names and paths" {
+  local name='feat|pipe' folder='work|tree'
+  add_worktree "$name" "$folder"
+  for cmd in ls recent branches health; do
+    if [[ "$cmd" == recent ]]; then grove_run recent --json; else grove_run "$cmd" demo --json; fi
+    [ "$status" -eq 0 ]
+    python3 - "$cmd" "$name" "$folder" "$output" <<'PY'
+import json,sys
+cmd,name,folder,raw=sys.argv[1:]
+data=json.loads(raw)
+rows=data if isinstance(data,list) else data['branches' if cmd=='branches' else 'worktrees']
+row=next(r for r in rows if r.get('branch',r.get('name'))==name)
+if cmd!='health':
+    assert row.get('path',row.get('worktree_path')).endswith('/'+folder),row
+PY
+  done
+}
+
+@test "health identifies detached worktrees and their findings by path and exposes an unknown score" {
+  for folder in first second; do
+    git --git-dir="$HERD_ROOT/demo.git" worktree add -q --detach "$HERD_ROOT/$folder" main
+  done
+  grove_run health demo --json
+  [ "$status" -eq 0 ]
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["score"] is None and d["overall_grade"]=="?"; paths={r["path"] for r in d["worktrees"]}; assert len(paths)==2 and {i["path"] for i in d["issues"]}==paths' "$output"
+}
+
+@test "branches distinguishes a lost upstream from a branch never pushed" {
+  add_tracking_worktree feature/tracked tracked
+  git --git-dir="$HERD_ROOT/demo.git" config branch.feature/tracked.merge refs/heads/missing
+  git --git-dir="$HERD_ROOT/demo.git" branch never-pushed main
+  grove_run branches demo --json
+  [ "$status" -eq 0 ]
+  python3 -c 'import json,sys; rows={r["name"]:r for r in json.loads(sys.argv[1])["branches"]}; assert rows["feature/tracked"]["upstream_gone"] and not rows["never-pushed"]["upstream_gone"]' "$output"
+}

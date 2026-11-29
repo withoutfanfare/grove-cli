@@ -202,8 +202,8 @@ interactive_dashboard() {
     collect_worktree_statuses "$git_dir"
 
     for wt_entry in "${repo_wts[@]}"; do
-      wt_path="${wt_entry%%|*}"
-      branch="${wt_entry##*|}"
+      wt_path="${wt_entry%%$'\0'*}"
+      branch="${wt_entry#*$'\0'}"
       [[ -d "$wt_path" && "$branch" != "$GROVE_DETACHED_BRANCH" ]] || continue
 
       result="$(calculate_health_score "$wt_path")" || result="F|0|error"
@@ -221,7 +221,7 @@ interactive_dashboard() {
       display_line="$(printf "%-15s │ %-30s │ %s │ %s │ %-6s" \
         "${repo_name:0:15}" "${branch:0:30}" "$grade" "$dirty_icon" "$age")"
 
-      entries+=("${display_line}|${repo_name}|${branch}|${wt_path}")
+      entries+=("${display_line}"$'\0'"${repo_name}"$'\0'"${branch}"$'\0'"${wt_path}")
     done
   done
 
@@ -259,7 +259,7 @@ Actions: [p]ull [s]ync [o]pen [c]ode [r]emove [i]nfo [Enter]=cd"
   local -a rows=()
   local i
   for (( i = 1; i <= ${#entries}; i++ )); do
-    rows+=("$i"$'\t'"${entries[i]%%|*}")
+    rows+=("$i"$'\t'"${entries[i]%%$'\0'*}")
   done
 
   selection="$(printf '%s\n' "${rows[@]}" | _fzf_select "${fzf_opts[@]}")" || return $?
@@ -279,11 +279,11 @@ Actions: [p]ull [s]ync [o]pen [c]ode [r]emove [i]nfo [Enter]=cd"
   local full_entry="${entries[sel_idx]}"
 
   # Parse the entry: display|repo|branch|path
-  local rest="${full_entry#*|}"
-  local repo="${rest%%|*}"
-  rest="${rest#*|}"
-  local branch="${rest%%|*}"
-  local wt_path="${rest#*|}"
+  local rest="${full_entry#*$'\0'}"
+  local repo="${rest%%$'\0'*}"
+  rest="${rest#*$'\0'}"
+  local branch="${rest%%$'\0'*}"
+  local wt_path="${rest#*$'\0'}"
 
   print -r -- ""
   info "Selected: ${C_CYAN}$repo${C_RESET} / ${C_MAGENTA}$branch${C_RESET}"

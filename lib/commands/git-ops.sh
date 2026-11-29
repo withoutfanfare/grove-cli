@@ -232,8 +232,8 @@ _pull_all_for_repo() {
   [[ "$max_jobs" =~ ^[1-9][0-9]*$ ]] || max_jobs=4
   local wt_path wt_branch
   for wt_entry in "${worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    wt_branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    wt_branch="${wt_entry#*$'\0'}"
 
     # Sliding window: before starting job idx, wait for job idx - max_jobs.
     (( idx >= max_jobs )) && { wait "${pids[idx - max_jobs + 1]}" 2>/dev/null || true; }
@@ -300,7 +300,7 @@ _pull_all_for_repo() {
     local result_data result_status already_up commits msg success _je_branch
     idx=0
     for wt_entry in "${worktrees[@]}"; do
-      wt_branch="${wt_entry##*|}"
+      wt_branch="${wt_entry#*$'\0'}"
       json_escape "$wt_branch"; _je_branch="$REPLY"
       if [[ ! -f "$tmpdir/$idx" ]]; then
         # No result file: the job died before recording its outcome. Emit an explicit
@@ -354,7 +354,7 @@ _pull_all_for_repo() {
   local result_data result_status
   idx=0
   for wt_entry in "${worktrees[@]}"; do
-    wt_branch="${wt_entry##*|}"
+    wt_branch="${wt_entry#*$'\0'}"
     if [[ -f "$tmpdir/$idx" ]]; then
       result_data="$(cat "$tmpdir/$idx")"
       # Parse JSON using pure Zsh (zero subprocess spawns)
