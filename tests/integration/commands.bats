@@ -493,3 +493,10 @@ assert 'behind:6' in w['issues'] and 'changes:1' in w['issues'], w
   [ "$status" -ne 0 ]
   printf '%s' "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["success"] is False'
 }
+
+@test "help places trust commands before flags and lists services switch" {
+  run_grove --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *prune-plan*FLAGS* ]]
+  [[ "$output" == *'horizon, logs, doctor, switch'* ]]
+}
