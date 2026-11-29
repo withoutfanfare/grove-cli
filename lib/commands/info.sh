@@ -485,16 +485,13 @@ cmd_repos() {
   fi
 
   # Declare loop variables outside loops to avoid zsh re-declaration output
-  local git_dir wt_list wt_count _je_repo
+  local wt_list wt_count _je_repo
 
   if [[ "$JSON_OUTPUT" == true ]]; then
     local json_items=()
     while IFS= read -r repo; do
-      git_dir="$(git_dir_for "$repo")"
-      wt_list="$(git --git-dir="$git_dir" worktree list 2>/dev/null)"
+      wt_list="$(list_worktree_branches "$repo")"
       wt_count="$(count_lines "$wt_list")"
-      wt_count=$((wt_count - 1))  # Subtract bare repo entry
-      (( wt_count < 0 )) && wt_count=0
       json_escape "$repo"; _je_repo="$REPLY"
       json_items+=("{\"name\": \"$_je_repo\", \"worktrees\": $wt_count}")
     done <<< "$repos"
@@ -504,11 +501,8 @@ cmd_repos() {
     print -r -- "${C_BOLD}Repositories in ${C_CYAN}$HERD_ROOT${C_RESET}"
     print -r -- ""
     while IFS= read -r repo; do
-      git_dir="$(git_dir_for "$repo")"
-      wt_list="$(git --git-dir="$git_dir" worktree list 2>/dev/null)"
+      wt_list="$(list_worktree_branches "$repo")"
       wt_count="$(count_lines "$wt_list")"
-      wt_count=$((wt_count - 1))  # Subtract bare repo entry
-      (( wt_count < 0 )) && wt_count=0
       print -r -- "  ${C_GREEN}$repo${C_RESET} ${C_DIM}($wt_count worktrees)${C_RESET}"
     done <<< "$repos"
     print -r -- ""

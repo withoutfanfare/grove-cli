@@ -74,6 +74,12 @@ identity() {
     run "$GROVE_ROOT/grove" register "$TEST_TEMP_DIR/$repo"
     [ "$status" -eq 0 ]
   done
+  run --separate-stderr "$GROVE_ROOT/grove" repos --json
+  [ "$status" -eq 0 ]
+  python3 -c 'import json,sys; assert {r["name"]:r["worktrees"] for r in json.loads(sys.argv[1])} == {"normal":1,"bare":0}' "$output"
+  run --separate-stderr "$GROVE_ROOT/grove" ls normal --json
+  [ "$status" -eq 0 ]
+  python3 -c 'import json,os,sys; r,=json.loads(sys.argv[1]); assert r["branch"]=="main" and os.path.samefile(r["path"],sys.argv[2])' "$output" "$TEST_TEMP_DIR/normal"
   [ -e "$HERD_ROOT/normal.git/HEAD" ]
   git --git-dir="$HERD_ROOT/normal.git" worktree list --porcelain | grep -F "$TEST_TEMP_DIR/normal"
   [ "$HERD_ROOT/bare.git/HEAD" -ef "$TEST_TEMP_DIR/bare.git/HEAD" ]
