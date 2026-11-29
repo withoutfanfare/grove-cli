@@ -413,3 +413,14 @@ GATE
     [[ "$output" == *"not an executable"* ]]
   done
 }
+
+@test "bundled removal gate takes precedence over another checker on PATH" {
+  stub_gate 0 "clear"
+  run env PATH="$STUB_BIN:$PATH" GROVE_REMOVAL_CHECK_BIN= zsh -c '
+    source "$GATE_FNS"
+    bundled_removal_check() { return 1; }
+    removal_check_binary
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = bundled_removal_check ]
+}

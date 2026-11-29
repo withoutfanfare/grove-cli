@@ -104,7 +104,9 @@ removal.
   `Remove anyway?` confirmation.
 - **Grove does not reproduce the safety checks.** It relays the gate output and
   uses its exit status. Set `GROVE_REMOVAL_CHECK_BIN` to select a specific
-  executable; otherwise Grove checks `PATH`, `~/.local/bin`, and `~/.claude/bin`.
+  executable. Otherwise the bundled checker takes precedence over `PATH`. When the
+  module runs without its bundled checker, it also probes `PATH`, `~/.local/bin`
+  and `~/.claude/bin`.
 - **Tests use a hermetic gate.** `tests/test-helper.bash` points
   `GROVE_REMOVAL_CHECK_BIN` at a local stub, and
   `tests/integration/removal-gate.bats` covers gate behaviour.
