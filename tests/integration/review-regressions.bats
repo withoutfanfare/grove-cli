@@ -713,3 +713,9 @@ GIT
   grove_run summary demo feature/unborn main --json
   assert_json_error
 }
+
+@test "repository validation rejects nested names before filesystem lookup" {
+  grove_run ls team/app --json
+  assert_json_error
+  [[ "$output" == *INVALID_REPO* ]]
+}

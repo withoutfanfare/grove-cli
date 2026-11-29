@@ -838,6 +838,10 @@ validate_name() {
     error_exit "$error_code" "Invalid $type name: '$input' (only alphanumeric, dash, underscore, slash, dot allowed)" 2
   fi
 
+  if [[ "$type" == repository && "$input" == */* ]]; then
+    error_exit "$error_code" "Invalid repository name: slashes are not allowed" 2
+  fi
+
   # Block empty segments in paths
   if [[ "$input" =~ // || "$input" =~ /$ ]]; then
     error_exit "$error_code" "Invalid $type name: '$input' (malformed path)" 2
