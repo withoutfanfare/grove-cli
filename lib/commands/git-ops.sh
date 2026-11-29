@@ -429,7 +429,8 @@ cmd_sync() {
   validate_git_ref "$base" "base ref"
 
   [[ "$JSON_OUTPUT" != true ]] && info "Fetching latest..."
-  git --git-dir="$git_dir" fetch --all --prune --quiet 2>/dev/null || { [[ "$JSON_OUTPUT" != true ]] && warn "Fetch failed (continuing with local refs)"; }
+  git --git-dir="$git_dir" fetch --all --prune --quiet ||
+    error_exit "GIT_ERROR" "fetch failed. Sync stopped before rebasing onto stale refs" 4
 
   # Check for uncommitted changes
   if [[ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]]; then
@@ -445,7 +446,7 @@ cmd_sync() {
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then
     local sync_output sync_exit_code=0
-    sync_output="$(git -C "$wt_path" rebase "$base" 2>&1)" || sync_exit_code=$?
+    sync_output="$(LC_ALL=C git -C "$wt_path" rebase "$base" 2>&1)" || sync_exit_code=$?
 
     local conflicts=false commits_rebased=0
 

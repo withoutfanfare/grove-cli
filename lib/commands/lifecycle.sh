@@ -503,14 +503,14 @@ cmd_rm() {
     # Capture status with '|| remove_status=$?' so a failing command substitution
     # does not abort the script under 'set -e' (a plain assignment would).
     remove_status=0
-    remove_output="$(git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
+    remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
     # A worktree locked by another tool (e.g. Supacode) refuses a single --force.
     # With -f the user has asked to remove it regardless, so unlock and retry.
     if (( remove_status != 0 )) && [[ "$remove_output" == *"locked working tree"* ]]; then
       warn "Worktree is locked - unlocking and retrying..."
       git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null || true
       remove_status=0
-      remove_output="$(git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
+      remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
     fi
     if (( remove_status != 0 )); then
       # Handle "Directory not empty" caused by untracked files left in the worktree directory
@@ -532,7 +532,7 @@ cmd_rm() {
       fi
     fi
   else
-    remove_output="$(git --git-dir="$git_dir" worktree remove "$wt_path" 2>&1)" || {
+    remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove "$wt_path" 2>&1)" || {
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
         warn "Directory contains untracked files - use -f to force removal"
         error_exit "GIT_ERROR" "worktree directory not empty" 4

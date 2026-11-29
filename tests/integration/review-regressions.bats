@@ -681,3 +681,11 @@ GIT
   [ "$status" -eq 0 ]
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["commits_pulled"] == 1 and not d["already_up_to_date"]' "$output"
 }
+
+@test "sync fails before rebasing when the remote cannot be fetched" {
+  add_tracking_worktree feature/offline offline
+  git --git-dir="$HERD_ROOT/demo.git" remote set-url origin "$TEST_TEMP_DIR/absent"
+  grove_run sync demo feature/offline main --json
+  [ "$status" -ne 0 ]
+  python3 -c 'import json,sys; assert json.loads(sys.argv[1])["success"] is False' "$output"
+}
