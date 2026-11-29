@@ -178,8 +178,8 @@ run_zsh() {
 @test "git_status_bounded: a git that cannot start is a failure, not a clean result" {
   mkdir -p "$TEST_TEMP_DIR/nogit"
   ln -s "$(command -v perl)" "$TEST_TEMP_DIR/nogit/perl"
-  run env PATH="$TEST_TEMP_DIR/nogit" "$(command -v zsh)" -c "source '$GIT_FNS'; git_status_bounded '$REPO' --porcelain"
-  [ "$status" -ne 0 ]
+  bats_require_minimum_version 1.5.0
+  run -127 env PATH="$TEST_TEMP_DIR/nogit" "$(command -v zsh)" -c "source '$GIT_FNS'; git_status_bounded '$REPO' --porcelain"
 }
 
 @test "git_status_bounded: a time limit that would disable the alarm falls back to 10s" {
