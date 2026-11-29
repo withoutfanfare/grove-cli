@@ -18,13 +18,13 @@ A few conventions used throughout:
 
 - **Core Commands** — [add](#grove-add) · [rm](#grove-rm) · [move](#grove-move) · [clone](#grove-clone) · [ls](#grove-ls) · [repos](#grove-repos) · [status](#grove-status) · [config](#grove-config) · [templates](#grove-templates)
 - **Navigation** — [cd](#grove-cd) · [code](#grove-code) · [open](#grove-open) · [switch](#grove-switch) · [exec](#grove-exec)
-- **Git Operations** — [pull](#grove-pull) · [pull-all](#grove-pull-all) · [sync](#grove-sync) · [diff](#grove-diff) · [summary](#grove-summary) · [log](#grove-log) · [changes](#grove-changes) · [branches](#grove-branches) · [prune](#grove-prune)
+- **Git Operations** — [fetch](#grove-fetch) · [pull](#grove-pull) · [pull-all](#grove-pull-all) · [sync](#grove-sync) · [diff](#grove-diff) · [summary](#grove-summary) · [log](#grove-log) · [changes](#grove-changes) · [branches](#grove-branches) · [prune](#grove-prune) · [prune-plan](#grove-prune-plan) · [prune-execute](#grove-prune-execute) · [removal-check](#grove-removal-check)
 - **Information & Monitoring** — [dashboard](#grove-dashboard) · [info](#grove-info) · [recent](#grove-recent) · [health](#grove-health) · [report](#grove-report) · [clean](#grove-clean)
 - **Laravel Commands** — [fresh](#grove-fresh) · [migrate](#grove-migrate) · [tinker](#grove-tinker)
 - **Parallel Operations** — [build-all](#grove-build-all) · [exec-all](#grove-exec-all)
 - **Service Management** — [services status](#grove-services-status) · [start](#grove-services-start) · [stop](#grove-services-stop) · [restart](#grove-services-restart) · [apps](#grove-services-apps) · [add](#grove-services-add) · [remove](#grove-services-remove) · [horizon](#grove-services-horizon) · [logs](#grove-services-logs) · [doctor](#grove-services-doctor)
-- **Utilities** — [doctor](#grove-doctor) · [setup](#grove-setup) · [repair](#grove-repair) · [upgrade](#grove-upgrade) · [version](#grove-version) · [cleanup-herd](#grove-cleanup-herd) · [unlock](#grove-unlock) · [share-deps](#grove-share-deps) · [alias](#grove-alias) · [group](#grove-group) · [restructure](#grove-restructure)
-- **Reference** — [Global Flags](#global-flags) · [Shell Completion](#shell-completion) · [JSON Output Reference](#json-output-reference) · [Branch Shortcuts](#branch-shortcuts) · [Configuration](#configuration) · [Health Score System](#health-score-system)
+- **Utilities** — [doctor](#grove-doctor) · [setup](#grove-setup) · [repair](#grove-repair) · [upgrade](#grove-upgrade) · [version](#grove-version) · [cleanup-herd](#grove-cleanup-herd) · [lock](#grove-lock) · [unlock](#grove-unlock) · [share-deps](#grove-share-deps) · [alias](#grove-alias) · [group](#grove-group) · [restructure](#grove-restructure)
+- **Reference** — [Global Flags](#global-flags) · [Shell Completion](#shell-completion) · [JSON Output Reference](#json-output-reference) · [Error Codes](#error-codes) · [Branch Shortcuts](#branch-shortcuts) · [Configuration](#configuration) · [Health Score System](#health-score-system)
 
 ---
 
@@ -41,6 +41,7 @@ grove add <repo> <branch> [base]
 grove add -i
 grove add <repo> <branch> --template=<name>
 grove add <repo> <branch> --dry-run
+grove add <repo> <branch> --dir <name>
 ```
 
 **Arguments**
@@ -58,7 +59,8 @@ grove add <repo> <branch> --dry-run
 | `-i`, `--interactive` | Guided creation wizard (requires fzf). Also reachable as bare `grove -i` (no command). |
 | `--dry-run` | Preview what would happen without executing |
 | `-t`, `--template=<name>` | Use a worktree template for setup hooks (`-t <name>` or `--template=<name>`) |
-| `-f`, `--force` | Allow creating a new branch that does not yet exist locally or on remote (otherwise `add` aborts and suggests checking the branch name) |
+| `--dir <name>`, `--as <name>` | Custom folder name (also `--dir=<name>`). The folder, Herd URL and database derive from `<name>` instead of the branch; the checked-out git branch stays the real branch. Useful to keep a long branch's `.test` domain short |
+| `-f`, `--force` | Allow creating a new branch that does not yet exist locally or on remote (otherwise `add` aborts and suggests checking the branch name), and bypass `BRANCH_PATTERN` with a warning |
 | `--json` | Output result as JSON |
 
 **Examples**
@@ -92,7 +94,7 @@ grove add example-app feature/new-work --dry-run
 5. Stores the base ref and database identity in the worktree's Git administrative directory so they survive folder moves
 6. Runs `post-add` lifecycle hooks
 
-> `--force` only affects the new-branch case: without it, `add` refuses to create a branch that exists neither locally nor on remote. It does **not** bypass `BRANCH_PATTERN` validation, which is enforced separately.
+> `--force` does two things in `add`: it lets `add` create a branch that exists neither locally nor on remote, and it lets a branch name that does not match `BRANCH_PATTERN` through with a warning instead of an error.
 
 **JSON output**
 
@@ -113,7 +115,8 @@ Removes a worktree with cleanup of associated resources.
 **Usage**
 
 ```bash
-grove rm [-f] [--allow-protected] [--delete-branch] [--drop-db] [--no-backup] <repo> [branch]
+grove rm [-f] [--allow-protected] [--delete-branch] [--drop-db] [--no-backup] [--dry-run] <repo> [branch]
+grove rm [-f] --path=<worktree-path> <repo>
 ```
 
 If `branch` is omitted and `fzf` is installed, an interactive picker is shown.
@@ -122,12 +125,13 @@ If `branch` is omitted and `fzf` is installed, an interactive picker is shown.
 
 | Flag | Description |
 |------|-------------|
-| `-f`, `--force` | Skip the protected branch check (never the removal gate) |
-| `--allow-protected` | Skip only the protected branch check. Unlike `-f`, a live-site link, an unknown database, a locked worktree and the removal gate still stop the removal |
+| `-f`, `--force` | Skip the protected branch check, remove a worktree the live site (`-current` link) points at, force `git worktree remove` (untracked files go too), and with `--drop-db` carry on without any database backup or drop when the database cannot be identified. Never the removal gate, a lock, the primary checkout or `DATABASE_UNSAFE` |
+| `--allow-protected` | Skip only the protected branch check. Unlike `-f`, a live-site link and an unknown database still stop the removal; a lock and the removal gate stop both |
 | `--delete-branch` | Also delete the local git branch |
 | `--path=<path>` | Remove a detached worktree (one with no branch) by its folder instead of a branch; only a registered, detached worktree of the repo qualifies |
 | `--drop-db` | Request that the database be dropped (delegated to hooks) |
 | `--no-backup` | Request that the database backup be skipped (delegated to hooks) |
+| `--dry-run` | Show what would happen, including the removal gate's verdict and the hooks that would run, then stop before any hook, git or Herd action |
 | `--json` | Output result as JSON |
 
 **Examples**
@@ -154,16 +158,19 @@ grove rm -f --delete-branch --drop-db example-app feature/done
 
 **What it does**
 
-1. Runs `pre-rm` lifecycle hooks (a non-zero exit aborts removal)
-2. Removes the worktree directory
-3. Optionally deletes the local branch (`--delete-branch`)
-4. Prunes stale worktree references
-5. Runs `post-rm` lifecycle hooks
+1. Refuses the primary checkout (`WORKTREE_IN_USE`), a locked worktree (`WORKTREE_LOCKED`), a worktree the live site points at unless `-f` (`WORKTREE_IN_USE`), a `--drop-db` request whose database is shared with another worktree or cannot be proved private (`DATABASE_UNSAFE`), and a protected branch unless `--allow-protected` or `-f` (`PROTECTED_BRANCH`)
+2. Runs the removal gate (`wt-removal-check`); a block stops the removal (`REMOVAL_BLOCKED`) unless you confirm it interactively
+3. Runs `pre-rm` lifecycle hooks (a non-zero exit aborts removal)
+4. Runs the removal gate again, because a hook may have created work or let an agent session start. A new loss blocks the removal even if you confirmed the first verdict
+5. Removes the worktree directory and its git entry
+6. Optionally deletes the local branch (`--delete-branch`)
+7. Runs `post-rm` lifecycle hooks, then restarts Herd
 
 > Database backup/drop is **not** performed by `rm` itself — it is delegated to the lifecycle hooks. `--drop-db`/`--no-backup` are intent flags passed through to those hooks; the JSON contract reports `db_drop_requested` (the request), not a confirmed drop.
 
 **Safety**
 
+- A locked worktree is never removed, whatever the flags: `rm` fails with `WORKTREE_LOCKED` (exit 6) and names the reason. Run `grove unlock <repo> <branch>` first. This covers locks from `grove lock`, `git worktree lock` and other tools such as Supacode
 - Protected branches (`staging`, `main`, `master`) require `--allow-protected` or `-f` to remove
 - Requires the requested branch to match an exact registered Git worktree
 - Runs the removal gate (`wt-removal-check`) before the pre-rm hooks and before git touches anything. Uncommitted changes, commits no remote has, or a live agent session block the removal, and the gate prints exactly what would be lost. `-f` does not bypass it: interactively you are asked `Remove anyway? [y/N]`; with `--json` the removal fails with `REMOVAL_BLOCKED` and the loss in the message, and there is no override
@@ -212,7 +219,7 @@ If `branch` is omitted and `fzf` is installed, an interactive branch picker is s
 
 | Flag | Description |
 |------|-------------|
-| `-f`, `--force` | Skip confirmation prompt |
+| `-f`, `--force` | Skip confirmation prompt, and move a worktree the live site (`-current` link) points at, with a warning that the link will break (otherwise `WORKTREE_IN_USE`) |
 
 **Examples**
 
@@ -323,7 +330,9 @@ grove ls --pretty example-app
     cd      cd '/Users/you/Herd/example-app-worktrees/example-app'
 ```
 
-Mismatch warnings are shown when a worktree's directory name no longer matches its branch (e.g., after running `git checkout` inside the worktree).
+Mismatch warnings are shown when a worktree's branch has been switched since its folder was made (e.g. after running `git switch` inside the worktree). A short folder chosen with `grove add --dir` is not a mismatch: Grove checks the worktree's own HEAD log, and only a recorded branch switch counts. A worktree idle for longer than Git keeps that log (90 days by default) can warn again.
+
+Locked worktrees show `locked  yes (reason)`.
 
 **JSON output**
 
@@ -338,14 +347,24 @@ Mismatch warnings are shown when a worktree's directory name no longer matches i
     "ahead": 0,
     "behind": 0,
     "mismatch": false,
+    "locked": false,
+    "lock_reason": "",
     "health_grade": "A",
     "health_score": 100,
     "lastAccessed": "2025-01-15T10:30:00Z",
     "merged": false,
-    "stale": false
+    "stale": false,
+    "base_ref": "origin/staging",
+    "base_sha": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+    "head_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    "behind_base": 0,
+    "behind_threshold": 50,
+    "checked_at": "2025-01-15T10:31:00Z"
   }
 ]
 ```
+
+`merged`, `stale` and `behind_base` are `null` when the comparison with the base could not be made, or when HEAD or the base moved while it was being made; `health_grade` is then `"?"` and `health_score` is `0`. `base_sha` and `head_sha` are empty strings when they cannot be resolved. `behind_threshold` is `GROVE_STALE_THRESHOLD` (default 50).
 
 ---
 
@@ -1145,6 +1164,39 @@ Object: `{repo, stale_refs_pruned, merged_branches: [{name, deleted, reason}], s
   "summary": {"branches_found": 1, "branches_deleted": 1}
 }
 ```
+
+---
+
+### grove prune-plan
+
+Read-only. Lists exactly which local branches a prune would delete, for the desktop app to show and confirm. Always prints JSON.
+
+```bash
+grove prune-plan <repo>
+```
+
+Output: `{"success": true, "data": {schema_version, repo, git_dir, base_ref, base_sha, checked_at, evidence_state, targets: [{kind, ref, name, sha}], skipped: [{name, reason}], stale_registrations}}`. A branch is skipped when it is the comparison base, protected, checked out in a worktree, or not merged into the base. Stale worktree registrations are left alone (`stale_registrations` is always empty).
+
+### grove prune-execute
+
+Deletes only the branches listed in a confirmed plan from `prune-plan`, and only those still at the same commit and still eligible when it runs.
+
+```bash
+grove prune-execute <repo> <plan-file>
+```
+
+The plan must come from the same repository, with `schema_version` 1 and `evidence_state` `"clear"`. A missing plan file fails with `INVALID_INPUT`; a plan that cannot be used fails with `PLAN_UNAVAILABLE` (exit 2).
+
+### grove removal-check
+
+Read-only. Gives the verdict `grove rm` would reach, without removing anything. Always prints JSON.
+
+```bash
+grove removal-check <repo> <branch>
+grove removal-check --path=<worktree-path> <repo>
+```
+
+Output: `{"success": true, "data": {repo, branch, path, verdict, checked_at, checks: [{id, label, state, message}], database: {name, will_drop}}}`. `verdict` is `clear`, `blocked` or `unknown`. The checks cover the removal gate, the live-site link, branch protection and the database. `-f`, `--allow-protected` and `--drop-db` are taken into account. `grove rm` runs the gate again before it removes anything.
 
 ---
 
@@ -2068,22 +2120,55 @@ grove cleanup-herd
 
 ---
 
-### grove unlock
+### grove lock
 
-Removes stale git index lock files that can prevent git operations.
+Locks a worktree so nothing removes it by mistake. Use it for work you are coming back to.
 
 **Usage**
 
 ```bash
-grove unlock [repo]
+grove lock [--json] <repo> <branch> [reason]
+```
+
+It uses Git's own worktree lock (`git worktree lock --reason`), so the lock is stored in the repository and respected by Git, `grove prune`, Codex and other worktree tools as well as Grove. While it is locked:
+
+- `grove rm` refuses it with `WORKTREE_LOCKED` (exit 6), even with `-f`
+- `wt-removal-check` reports it as blocked, so agents stop too
+- `grove ls` shows `locked  yes (reason)`, and `ls --json` sets `locked` and `lock_reason`
+
+Without a reason, it records "Locked with grove on <date>". Locking a locked worktree changes nothing.
+
+**Examples**
+
+```bash
+grove lock example-app feature/gift-aid "Gift Aid work still to finish"
+grove lock --json example-app feature/events
+```
+
+**JSON output:** `{"success": true, "repo", "branch", "path", "locked": true, "lock_reason"}`
+
+---
+
+### grove unlock
+
+With a branch, unlocks a worktree locked by `grove lock` (or `git worktree lock`), so it can be removed again. Without a branch, removes stale git `index.lock` files that can block git operations.
+
+**Usage**
+
+```bash
+grove unlock <repo> <branch>   # unlock a worktree
+grove unlock [repo]            # clear stale index.lock files
 ```
 
 **Examples**
 
 ```bash
+grove unlock example-app feature/gift-aid
 grove unlock example-app
 grove unlock          # All repos
 ```
+
+**JSON output (worktree):** `{"success": true, "repo", "branch", "path", "locked": false, "lock_reason": ""}`
 
 ---
 
@@ -2237,7 +2322,9 @@ grove prune example-app -f        # ✔
 | `-q`, `--quiet` | Suppress informational output |
 | `-f`, `--force` | Skip confirmations, force operations |
 | `-i`, `--interactive` | Interactive worktree creation wizard (bare `grove -i` with no command also enters the wizard) |
-| `--dry-run` | Preview worktree creation without executing (`grove add`) |
+| `--dry-run` | Preview without changing anything (`grove add`, `rm`, `clean`) |
+| `--dir <name>`, `--as <name>` | Custom folder name; the Herd URL and database follow it (with `add`) |
+| `--path=<path>` | Name a detached worktree by its folder (with `rm` and `removal-check`) |
 | `--json` | Output in JSON format (data contract) |
 | `--pretty` | Colourised, formatted JSON output (uses `jq`/`python3`, with a plain fallback). Ignored by `grove config --json`. |
 | `--no-cache` | Bypass the fetch cache — always fetch fresh from remote (sets `GROVE_FETCH_CACHE_TTL=0`) |
@@ -2262,8 +2349,8 @@ grove prune example-app -f        # ✔
 
 | Command | Supported flags |
 |---------|----------------|
-| `add` | `-i`, `--dry-run`, `--json`, `-t`/`--template`, `-f` |
-| `rm` | `-f`, `--allow-protected`, `--delete-branch`, `--drop-db`, `--no-backup`, `--json`, `--pretty` |
+| `add` | `-i`, `--dry-run`, `--json`, `-t`/`--template`, `--dir`/`--as`, `-f` |
+| `rm` | `-f`, `--allow-protected`, `--delete-branch`, `--drop-db`, `--no-backup`, `--path=`, `--dry-run`, `--json`, `--pretty` |
 | `move` | `-f` |
 | `clone` | `--json`, `--pretty` |
 | `ls` | `--json`, `--pretty` |
@@ -2319,7 +2406,7 @@ grove ls example-app --json | python3 -c "import json,sys; json.load(sys.stdin)"
 | Command | Output type | Top-level shape |
 |---------|-------------|-----------------|
 | `grove repos --json` | Array | `[{name, worktrees}]` |
-| `grove ls <repo> --json` | Array | `[{path, branch, sha, url, dirty, ahead, behind, mismatch, health_grade, health_score, lastAccessed, merged, stale}]` |
+| `grove ls <repo> --json` | Array | `[{path, branch, sha, url, dirty, ahead, behind, mismatch, locked, lock_reason, health_grade, health_score, lastAccessed, merged, stale, base_ref, base_sha, head_sha, behind_base, behind_threshold, checked_at}]` (`ahead`, `behind`, `merged`, `stale`, `behind_base` and `lastAccessed` can be `null`) |
 | `grove status <repo> --json` | Array | `[{branch, path, sha, dirty, changes, ahead, behind, stale, age, age_days, merged}]` |
 | `grove branches <repo> --json` | Object | `{repo, branches: [{name, type, has_worktree, worktree_path, sha, last_commit_at}]}` |
 | `grove recent --json` | Array | `[{repo, branch, path, url, accessed_at, accessed_ago, dirty}]` |
@@ -2340,6 +2427,39 @@ grove ls example-app --json | python3 -c "import json,sys; json.load(sys.stdin)"
 | `grove services apps --json` | Array | `[{name, system_name, services, supervisor_process, domain}]` |
 
 > `grove dashboard` and `grove report` do **not** support `--json`.
+
+`prune-plan`, `prune-execute` and `removal-check` always print JSON, wrapped as `{"success": true, "data": {...}}`.
+
+---
+
+## Error Codes
+
+With `--json`, a failure prints `{"success": false, "error": {"code": "...", "message": "..."}}` on stdout and exits with the status below.
+
+| Code | Exit | Meaning |
+|------|------|---------|
+| `ERROR` | 1 | Generic failure with no specific code |
+| `INVALID_INPUT` | 2 | Bad arguments or flags, or the user answered no at a prompt |
+| `INVALID_BRANCH` | 2 | Branch name failed validation |
+| `INVALID_REPO` | 2 | Repository name failed validation |
+| `PLAN_UNAVAILABLE` | 2 | `prune-plan`/`prune-execute` could not build or use the plan |
+| `REPO_NOT_FOUND` | 3 | No bare repository with that name |
+| `BRANCH_NOT_FOUND` | 3 | The branch does not exist |
+| `WORKTREE_NOT_FOUND` | 3 | No registered worktree matches |
+| `REPO_EXISTS` | 3 | `clone`/`register` target already exists |
+| `GIT_ERROR` | 4 | A git command failed (`grove fetch` exits 1 with this code) |
+| `WORKTREE_EXISTS` | 4 | A worktree already exists at the target |
+| `PROTECTED_BRANCH` | 4 | Removing a protected branch needs `--allow-protected` or `-f` |
+| `SITE_IN_USE` | 4 | The Herd site name is already taken |
+| `DATABASE_IN_USE` | 4 | The new worktree's database already exists, or could not be checked |
+| `HOOK_FAILED` | 5 | A pre-hook exited non-zero, or database creation failed during `add` |
+| `IO_ERROR` | 5 | A file or folder operation failed |
+| `COMMAND_FAILED` | 5 | `npm ci` or `npm run build` failed (`grove fresh`) |
+| `DATABASE_UNKNOWN` | 5 | Grove cannot tell which database belongs to the worktree |
+| `DATABASE_UNSAFE` | 5 | `--drop-db` refused: the database is shared with another worktree or cannot be proved private |
+| `REMOVAL_BLOCKED` | 6 | The removal gate found unsaved work or a live session, or could not run |
+| `WORKTREE_LOCKED` | 6 | The worktree is locked; run `grove unlock` first |
+| `WORKTREE_IN_USE` | 6 | The primary checkout, or a worktree the live site points at (without `-f`) |
 
 ---
 

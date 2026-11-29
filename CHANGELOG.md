@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`grove lock <repo> <branch> [reason]` and `grove unlock <repo> <branch>`** - Mark a worktree you are still working on so nothing removes it by mistake. Uses Git's own worktree lock, so Git, `grove prune`, Codex and other tools respect it too. `grove ls` shows it, and `ls --json` gains `locked` and `lock_reason`. `grove unlock <repo>` with no branch still clears stale `index.lock` files
+- **The removal check reports locks** - `wt-removal-check` blocks a locked worktree and names the reason, so agents that check before deleting stop as well
+
+### Changed
+- **`grove rm` refuses a locked worktree, whatever the flags** - It fails with `WORKTREE_LOCKED` (exit 6). Previously `rm -f` unlocked a worktree locked by another tool (such as Supacode) and removed it anyway; a lock now means "do not remove". Unlock it first
+
+### Fixed
+- **No false "mismatch" on short folder names** - A worktree made with `grove add --dir` (or in a repository without a per-worktree database record, such as one with a shared database) was always flagged as a mismatch. Grove now reads the worktree's own HEAD log, and only a real branch switch counts
+
 ## [4.2.1] - 2026-11-03
 
 ### Fixed
@@ -19,25 +29,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A maintained removal checker embedded in the single-file distribution; failed Git queries, malformed leases and locks block automated removal.
 - Per-worktree comparison refs, commits, thresholds and observation times; failed comparisons remain unknown.
 
-### Fixed
-- Configuration reports use the CLI's effective repository values and selected global file, preserving environment precedence.
-- Pruning uses Git's checked-out-branch protection and excludes the comparison base. The build preserves executable permissions and exits successfully after atomic replacement.
-
-
-### Added
 - **`grove rm --path=<path> <repo>`** - Removes a detached worktree by its folder. A detached worktree has no branch, and `rm` only accepted a branch name, so detached worktrees could not be removed through Grove at all. The path must be a registered, detached worktree of that repository; a worktree on a branch is still removed by its branch, and the removal gate and hooks run as usual
 - **`GROVE_SKIP_PUSH` template flag** - `grove add` has always pushed a brand-new branch to `origin` the moment the worktree exists, with no way to opt out. A template can now set `GROVE_SKIP_PUSH=true` to keep the branch local: `add` prints the `git push -u origin <branch>` it skipped, and `--dry-run` shows the flag and the skipped step. The default is unchanged. Like the other skip flags it belongs in the template - loading a template resets it, so an exported value only counts when no template is used
 - **`grove fetch [repo]`** - Refreshes a repository's remote-tracking refs and nothing else: `git fetch --all --prune`, no checkout, no merge, no rebase, so it is safe to run on a timer against a repository somebody is working in. Fetching was already a step inside `pull`, `sync` and `status`, but there was no way to ask for just it — and the Grove desktop app had been calling `grove fetch` all along to keep ahead/behind counts honest between actions, against a command that did not exist. Every call failed and the counts silently went stale. Auto-detects the repository from the current worktree, honours the fetch cache (`GROVE_FETCH_CACHE_TTL`, bypassed by `--no-cache`/`--refresh`), and — unlike `pull`/`sync`, which warn and carry on against local refs — treats a failed fetch as a failure, because here refreshing *is* the job and a caller polling on a timer has to be able to tell a real refresh from a no-op
 
 ### Fixed
+- Configuration reports use the CLI's effective repository values and selected global file, preserving environment precedence.
+- Pruning uses Git's checked-out-branch protection and excludes the comparison base. The build preserves executable permissions and exits successfully after atomic replacement.
 - **`grove rm -f` no longer depends on the database** - A forced removal refused with `DATABASE_UNKNOWN` whenever Grove could not tell which database belonged to the worktree, as with worktrees made by other tools (Codex) that have no `.env` and no recorded database. Removing them from the Grove app failed for every one. A forced removal now goes ahead with a warning and skips the database backup and drop, so it never acts on a guessed database name. Without `-f` the refusal is unchanged and now mentions `-f`
 - **Recent worktrees preserve custom URLs containing pipes** - URLs are kept outside the sortable records, preserving complete values and worktree identity without changing the JSON shape
 - **Existing worktree commands require exact Git identity** - Commands no longer fall back to a computed folder for existing worktrees. Slash/dash, case, missing-branch, detached, and folder-alias mismatches now fail before hooks or mutations; computed paths remain available for creation
 - **Database identity survives worktree aliases and moves** - New worktrees persist the selected database in their per-worktree Git administrative directory. Legacy worktrees use a literal `DB_DATABASE` from `.env`, or the canonical branch-derived value only when the folder is unambiguous; renamed or aliased legacy folders without either record now fail closed with `DATABASE_UNKNOWN`
-- **Lifecycle JSON remains parseable** - New-branch `add --json` notices no longer contaminate stdout, and dirty `rm --json` requests return `DIRTY_WORKTREE` without prompting. Successful result and error shapes remain unchanged
+- **Lifecycle JSON remains parseable** - New-branch `add --json` notices no longer contaminate stdout, and dirty `rm --json` requests fail without prompting (now `REMOVAL_BLOCKED`, see Changed). Successful result and error shapes remain unchanged
 - **`exec-all --all-repos` retains the executable** - Global flag parsing no longer causes the first command argument to be consumed before execution
 - **`grove ls` no longer stalls on repos with many worktrees** - the per-worktree work (git status, ahead/behind, health) ran one worktree at a time, so the wait grew in step with the worktree count. A repo with fourteen took 15–17s warm and ~30s on a cold cache, which reads as a hang rather than as slowness — the Grove desktop app appeared to freeze when such a repo was selected. That work now runs concurrently, bounded by the new `GROVE_STATUS_PARALLEL` (default 8), which roughly halves it: 15.4–17.2s to 7.8–8.5s on the same repo, measured as interleaved serial/parallel runs. It is a bit over 2× rather than 8× because what remains is dominated by process volume and by contention on the one object store every worktree shares. A single-worktree repo is unaffected (0.81s to 0.79s). Output is unchanged: results are indexed by input position and replayed in that order, so the text table and the JSON array keep exactly the ordering the serial walk produced, and row numbers still follow input position rather than whichever worktree finished first. `GROVE_STATUS_PARALLEL` is deliberately separate from `GROVE_MAX_PARALLEL`, which bounds *mutating* operations against a remote; set it to `1` to restore the old serial walk
-- **Per-worktree base refs** - the base ref is now stored in each worktree's own git administrative directory (`git rev-parse --git-path grove-base`) instead of `git config --local grove.base`. On a bare-repository layout `--local` resolves from the *common* config, so every linked worktree read the same value and a worktree's real base was silently replaced by whichever one was written last. The legacy config is still read when no sidecar exists, and still written for one release, so nothing needs migrating. `extensions.worktreeConfig` is never enabled
+- **Per-worktree base refs** - the base ref is now stored in each worktree's own git administrative directory (`git rev-parse --git-path grove-base`) instead of `git config --local grove.base`. On a bare-repository layout `--local` resolves from the *common* config, so every linked worktree read the same value and a worktree's real base was silently replaced by whichever one was written last. The legacy `grove.base` config is no longer read or written: a worktree with no sidecar falls back to `DEFAULT_BASE`. `extensions.worktreeConfig` is never enabled
 - **`grove repair <repo> --json`** - The repair command now honours `--json`, emitting a single RepairResult object (`success`, `repo`, `issues_found`, `issues_fixed`, `message`) for the Grove desktop app; `success` is false when issues were found but not fixed, and repairing all repositories with `--json` is rejected as unsupported
 - **Usable aliases and groups** - Aliases and groups now resolve at the point of use. `grove code/open/cd/switch <alias>` resolves an alias to its repo (a real repository of the same name always wins), and `grove build-all @group` / `grove exec-all @group <cmd>` expand a group to its member repos
 - **`grove report <repo> [--output <file>]` from the CLI** - The markdown status report now renders real multi-line output to stdout, or writes to a file with `--output`

@@ -178,8 +178,9 @@ git -C /path/to/worktree config --local grove.base origin/main
 ```bash
 grove rm myapp feature/login
 
-# Force removal of protected branches (defaults: staging, main, master)
-grove rm -f myapp staging
+# Remove a protected branch's worktree (defaults: staging, main, master).
+# --allow-protected lifts only that check; -f also works but overrides more.
+grove rm --allow-protected myapp staging
 
 # Also delete the LOCAL branch (use with care; the remote branch is untouched)
 grove rm myapp feature/login --delete-branch
@@ -391,7 +392,7 @@ grove build-all --all-repos
 
 These commands run from inside a worktree (auto-detect) or with an explicit `<repo> <branch>`.
 
-#### `grove fresh` — `migrate:fresh --seed` + `npm ci` + `npm run build` (auto-detect)
+#### `grove fresh` — `npm ci` + `npm run build` (auto-detect)
 
 ```bash
 # From inside a worktree
@@ -399,12 +400,9 @@ grove fresh
 
 # Or explicit
 grove fresh myapp feature/login
-
-# Skip the migrate:fresh confirmation prompt
-grove fresh -f myapp feature/login
 ```
 
-`grove fresh` runs `php artisan migrate:fresh --seed` (prompting for confirmation unless `-f`/`--force` is given, since it drops all tables), then `npm ci`, then `npm run build`.
+`grove fresh` runs `npm ci`, then `npm run build`, when the worktree has a `package.json`. It never touches the database: there is no migration step and no reset.
 
 #### `grove migrate` — run `php artisan migrate` (auto-detect)
 

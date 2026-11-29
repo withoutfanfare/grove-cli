@@ -77,6 +77,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Database operations** (create, backup, remove) → `lib/05-database.sh`
 - **Hook execution** → `lib/06-hooks.sh`
 - **Worktree removal gate** → `lib/13-removal-gate.sh`
+- **Trust contracts for the desktop app** (prune-plan, prune-execute, removal-check) → `lib/commands/trust.sh`
 
 **Command Modules:**
 - **Worktree lifecycle** (add, rm, move, clone) → `lib/commands/lifecycle.sh`
@@ -96,7 +97,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 removal.
 
 - **`-f` does not bypass the gate.** It forces git and permits protected branch
-  removal; it does not accept the loss of uncommitted changes, unpushed commits,
+  removal (`--allow-protected` permits only that); it does not accept the loss of uncommitted changes, unpushed commits,
   or work owned by a live agent session.
 - **The gate fails closed.** A blocking verdict or missing
   `wt-removal-check` stops JSON and non-interactive removals. In an interactive
@@ -142,7 +143,7 @@ The tool is structured as a single main script (`grove`) **generated from** modu
 **Command pattern:** Each command is a `cmd_<name>()` function. Adding a new command requires:
 1. Create `cmd_yourcommand()` function in the appropriate `lib/commands/*.sh` file
 2. Add to the `case` statement in `lib/99-main.sh` (main argument parser)
-3. Add to `show_help()` in `lib/99-main.sh`
+3. Add to `usage()` in `lib/99-main.sh`
 4. Update `_grove` completion script
 5. Rebuild with `./build.sh`
 6. Document in README.md
@@ -161,9 +162,9 @@ Run the full suite — count grows constantly. Focuses on security-critical vali
 
 **Database naming:** new databases use a normalised repository and branch (or alias) prefix and a 12-character hash of the original repository and branch. The complete name fits MySQL’s 64-character limit. Existing identities and the migration plan are described in the README.
 
-**Protected branches:** `staging`, `main`, `master` require `-f` flag to remove (configurable via `PROTECTED_BRANCHES`).
+**Protected branches:** `staging`, `main`, `master` need `--allow-protected` (lifts only this check) or `-f` to remove (configurable via `PROTECTED_BRANCHES`).
 
-**Lifecycle hooks:** Scripts in `~/.grove/hooks/{pre-add.d,post-add.d,pre-rm.d,post-rm.d,post-pull.d,post-sync.d}/` run at various points. Repo-specific hooks go in subdirectories matching the repo name.
+**Lifecycle hooks:** Scripts in `~/.grove/hooks/{pre-add.d,post-add.d,pre-rm.d,post-rm.d,pre-move.d,post-move.d,post-pull.d,post-sync.d,post-switch.d}/` run at various points. Repo-specific hooks go in subdirectories matching the repo name.
 
 ## Security Considerations
 

@@ -78,13 +78,18 @@ grove add scooda feature/login              # new worktree off default base
 grove add scooda feature/api main           # new worktree off a named base
 grove add --interactive                     # guided wizard
 grove add scooda feature/api --dry-run      # preview, create nothing
+grove add scooda feature/very-long-name --dir short   # short folder/URL/DB (alias --as)
 
 grove rm scooda feature/login               # remove a worktree
+grove rm scooda feature/login --dry-run     # preview, remove nothing
+grove rm --path=/path/to/detached scooda    # remove a detached worktree by folder
 grove rm scooda feature/login --delete-branch --drop-db   # full teardown
 grove move scooda feature/login better-name # rename/move a worktree
+grove lock scooda events-handover "Events still to finish"  # never removed, even with -f
+grove unlock scooda events-handover          # allow removal again
 ```
 
-Protected branches (`main`, `master`, `staging`) need `-f` to remove.
+Protected branches (`main`, `master`, `staging`) need `--allow-protected` to remove (`-f` also works but overrides more checks). Locked worktrees can't be removed at all until unlocked.
 
 ---
 
@@ -114,6 +119,7 @@ grove diff                 # diff vs base branch
 grove summary              # summarise changes vs base
 grove log -n 10            # recent commits
 grove changes              # uncommitted file changes
+grove fetch scooda         # refresh remote refs only
 grove prune scooda         # clean up stale worktrees
 grove prune --all-repos    # prune across every repo
 ```
@@ -123,7 +129,7 @@ grove prune --all-repos    # prune across every repo
 ## Laravel helpers (auto-detect from a worktree)
 
 ```bash
-grove fresh     # migrate:fresh + npm ci + build
+grove fresh     # npm ci + npm run build (database untouched)
 grove migrate   # artisan migrate
 grove tinker    # artisan tinker
 ```
@@ -153,7 +159,7 @@ grove doctor               # system requirements check
 
 grove clean scooda         # strip deps from inactive worktrees
 grove share-deps status    # share vendor/node_modules across worktrees
-grove unlock scooda        # clear stale git lock files
+grove unlock scooda        # no branch: clear stale git lock files
 grove repair scooda        # fix common issues (--recovery for aggressive)
 grove cleanup-herd         # remove orphaned Herd nginx configs
 grove upgrade              # self-update grove
@@ -166,10 +172,14 @@ grove upgrade              # self-update grove
 | Flag | Effect |
 |------|--------|
 | `-q`, `--quiet` | Suppress info output |
-| `-f`, `--force` | Skip confirmations / remove protected branches |
+| `-f`, `--force` | Skip confirmations / remove protected branches (not the removal gate or a lock) |
+| `--allow-protected` | Remove a protected branch's worktree, nothing else (`rm`) |
 | `--json` | Machine-readable output (used by grove-app) |
 | `--pretty` | Colourised JSON |
-| `--dry-run` | Preview `grove add` without creating |
+| `--dry-run` | Preview `grove add`, `rm` or `clean` without changing anything |
+| `--dir`, `--as` | Custom folder/URL/DB name (`add`) |
+| `--path=<path>` | Remove a detached worktree by its folder (`rm`) |
+| `--delete-branch` / `--drop-db` / `--no-backup` | Removal extras (`rm`) |
 | `-t`, `--template` | Apply a worktree template |
 | `--no-cache` / `--refresh` | Bypass / clear the fetch cache |
 

@@ -27,7 +27,7 @@
 - Keep multiple branches open at the same time, each in its own folder
 - Create and clean worktrees with one command
 - Optional Laravel Herd URLs, database setup, and artisan shortcuts
-- Safe by default: health checks, branch protection, mismatch warnings
+- Safe by default: health checks, branch protection, mismatch warnings, and `grove lock` for worktrees that must never be removed
 - Batch commands for pulling, building, and syncing across worktrees
 - Optional service management for Horizon, Reverb, and schedulers
 
@@ -199,10 +199,17 @@ grove add example-app staging
 grove add example-app feature/login
 grove add example-app feature/api origin/staging
 grove add -i                                          # interactive wizard (also: grove -i; needs fzf)
-grove add example-app feature/api --template=backend  # use template
+grove add example-app feature/api --template=backend  # use template (also: -t backend)
+grove add example-app feature/very-long-branch-name --dir short  # short folder/URL/DB name (alias: --as)
+grove add example-app feature/api --dry-run           # preview without creating
 grove move example-app feature/login login
 grove rm example-app feature/login
+grove rm --dry-run example-app feature/login          # preview without removing
 grove rm --drop-db --delete-branch example-app feature/login
+grove rm --allow-protected example-app staging        # remove a protected branch's worktree
+grove rm --path=/path/to/detached-worktree example-app  # remove a detached worktree by its folder
+grove lock example-app feature/login "Still working on it"  # rm refuses it, even with -f
+grove unlock example-app feature/login
 
 # Navigate
 # cd / code / open auto-detect the repo + branch when run from inside a worktree.
@@ -218,6 +225,7 @@ grove ls example-app
 grove status example-app
 grove dashboard
 grove info example-app feature/login
+grove fetch example-app                               # refresh remote refs only (no checkout)
 grove pull example-app feature/login
 grove pull-all example-app
 grove sync example-app feature/login
@@ -227,6 +235,9 @@ grove log example-app feature/login -n 10
 grove changes example-app feature/login
 grove branches example-app
 grove prune example-app
+grove prune-plan example-app                          # JSON preview of exact merged branch targets
+grove prune-execute example-app plan.json             # remove only the targets in a confirmed plan
+grove removal-check example-app feature/login         # read-only removal verdict (JSON)
 grove recent 10
 grove health example-app
 grove report example-app                              # markdown status report
@@ -269,7 +280,7 @@ grove templates
 grove repair example-app
 grove restructure example-app               # migrate worktrees to the nested layout shown above
 grove cleanup-herd
-grove unlock example-app
+grove unlock example-app                    # no branch: clear stale git lock files
 grove share-deps status
 grove upgrade
 ```
@@ -463,13 +474,15 @@ For full setup, config format, and troubleshooting, see [docs/guides/services.md
 | `-i, --interactive` | Launch interactive worktree creation wizard |
 | `--json` | Output in JSON format (machine-readable data contract, consumed by scripts and the grove-app desktop application) |
 | `--pretty` | Pretty-print JSON output with colours (needs `jq`) |
-| `--dry-run` | Preview actions without executing (`grove add`) |
+| `--dry-run` | Preview actions without executing (`grove add`, `rm`, `clean`) |
+| `--allow-protected` | Allow removing a protected branch's worktree, nothing else (with `rm`) |
 | `--delete-branch` | Delete branch when removing worktree |
+| `--path=<path>` | Remove a detached worktree by its folder (with `rm`) |
 | `--drop-db` | Drop database when removing worktree |
 | `--no-backup` | Skip database backup when removing worktree |
 | `--no-cache` | Bypass the fetch cache (always fetch fresh) |
 | `--refresh` | Clear the fetch cache before running the command |
-| `--template=<name>` | Apply template when creating worktree |
+| `--template=<name>`, `-t <name>` | Apply template when creating worktree |
 | `--all-repos` | Broaden `prune` / `pull-all` / `build-all` / `exec-all` to all repositories |
 | `-v, --version` | Show version (add `--check` to check for updates) |
 
@@ -477,6 +490,7 @@ Some flags are specific to a single command but still accepted on the command li
 
 | Flag | Used by |
 |------|---------|
+| `--dir <name>`, `--as <name>` | `grove add` — custom folder name; the Herd URL and database follow it, the git branch stays the same |
 | `--output <file>` | `grove report` — write the report to a file instead of stdout |
 | `-n N` | `grove log` — limit the number of commits shown (default 5) |
 | `--recovery` | `grove repair` — attempt more aggressive recovery |
@@ -530,9 +544,18 @@ git stash
 
 ### Can't remove staging/main/master worktree
 
-Protected branches require the force flag:
+Protected branches need `--allow-protected`, which lifts only that check:
 ```bash
-grove rm -f example-app staging
+grove rm --allow-protected example-app staging
+```
+`-f` also works, but it overrides more: it forces git to remove the folder even with untracked files, removes a worktree the live site (`-current` link) points at, and, with `--drop-db`, goes ahead without any database backup or drop when grove cannot tell which database is the worktree's. Neither flag bypasses the removal gate or a lock.
+
+### `WORKTREE_LOCKED`: the worktree is locked
+
+Someone locked it (`grove lock`, `git worktree lock`, or a tool such as Supacode) so it would not be removed. `-f` does not override a lock. If you really mean to remove it:
+```bash
+grove unlock example-app feature/login
+grove rm example-app feature/login
 ```
 
 ### Database not created
