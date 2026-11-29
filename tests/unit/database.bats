@@ -151,7 +151,8 @@ exit 0
 EOF
   chmod +x "$TEST_TEMP_DIR/bin/mysql"
 
-  run env PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" zsh -c '
+  rm "$GROVE_TEST_BIN/mysqldump"
+  run env PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh -c '
     warn() { print -r -- "$*"; }
     dim() { :; }
     source "$1/lib/05-database.sh"
@@ -178,7 +179,7 @@ exit 0
 EOF
   chmod +x "$TEST_TEMP_DIR/bin/mysql" "$TEST_TEMP_DIR/bin/mysqldump"
 
-  run env PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" zsh -c '
+  run env PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh -c '
     warn() { print -r -- "$*"; }
     dim() { :; }
     source "$1/lib/05-database.sh"
@@ -205,7 +206,7 @@ printf '%s\n' '-- disposable dump'
 EOF
   chmod +x "$TEST_TEMP_DIR/bin/mysql" "$TEST_TEMP_DIR/bin/mysqldump"
 
-  run env PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" zsh -c '
+  run env PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh -c '
     warn() { print -r -- "$*"; }
     dim() { :; }
     info() { :; }
@@ -236,7 +237,7 @@ exit 0
 EOF
   chmod +x "$TEST_TEMP_DIR/bin/mysql"
 
-  run env PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" zsh -c '
+  run env PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh -c '
     warn() { print -r -- "$*"; }
     dim() { :; }
     source "$1/lib/05-database.sh"

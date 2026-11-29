@@ -51,7 +51,7 @@ exit 1
 EOF
   chmod +x "$fake_bin/cat"
 
-  run env PATH="$fake_bin:/usr/bin:/bin" zsh "$BUILD_FIXTURE/build.sh" --output "$artifact"
+  run env PATH="$fake_bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh "$BUILD_FIXTURE/build.sh" --output "$artifact"
 
   [ "$status" -eq 1 ]
   [ "$(cat "$artifact")" = "known-good" ]

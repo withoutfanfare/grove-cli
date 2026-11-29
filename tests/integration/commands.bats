@@ -298,7 +298,7 @@ assert row['base_ref'] == 'main' and row['merged'] is True, row
 
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \
-    PATH="/usr/bin:/bin" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     HERD_ROOT="$HERD_ROOT" \
     GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
     GROVE_TEMPLATES_DIR="$TEST_TEMP_DIR/.grove/templates" \
@@ -316,7 +316,7 @@ assert row['base_ref'] == 'main' and row['merged'] is True, row
 
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \
-    PATH="/usr/bin:/bin" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     HERD_ROOT="$HERD_ROOT" \
     GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
     GROVE_TEMPLATES_DIR="$TEST_TEMP_DIR/.grove/templates" \
@@ -350,7 +350,7 @@ assert row['base_ref'] == 'main' and row['merged'] is True, row
 
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \
-    PATH="/usr/bin:/bin" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     HERD_ROOT="$HERD_ROOT" \
     GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
     NO_COLOR=1 \
@@ -369,7 +369,7 @@ assert row['base_ref'] == 'main' and row['merged'] is True, row
   # The real removal still works, and runs the hooks the preview listed.
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \
-    PATH="/usr/bin:/bin" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     HERD_ROOT="$HERD_ROOT" \
     GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
     NO_COLOR=1 \

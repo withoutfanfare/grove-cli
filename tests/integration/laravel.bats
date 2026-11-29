@@ -29,7 +29,7 @@ setup() {
 
   # PATH that keeps core tools (date, git, bash) available but excludes the
   # Herd/Homebrew locations where php normally lives, so `command -v php` fails.
-  export PHP_ABSENT_PATH="$FAKE_BIN:/usr/bin:/bin"
+  export PHP_ABSENT_PATH="$FAKE_BIN:$GROVE_TEST_BIN:/usr/bin:/bin"
 
   # Neutralise any real ~/.groverc so it cannot override our test HERD_ROOT
   # (load_config reads $GROVE_CONFIG, defaulting to ~/.groverc).

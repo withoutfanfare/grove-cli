@@ -38,7 +38,7 @@ teardown() {
 grove_run() {
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \
-    PATH="/usr/bin:/bin" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     HERD_ROOT="$HERD_ROOT" \
     GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
     GROVE_TEMPLATES_DIR="$TEST_TEMP_DIR/.grove/templates" \

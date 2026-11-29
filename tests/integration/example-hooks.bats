@@ -61,7 +61,7 @@ EOF
 
   run env \
     HOME="$TEST_HOME" \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     HOOK_TEST_DIR="$HOOK_TEST_DIR" \
     GROVE_DB_NAME=app__feature \
     GROVE_REPO=app \
@@ -93,7 +93,7 @@ EOF
 
   run env \
     HOME="$TEST_HOME" \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     HOOK_TEST_DIR="$HOOK_TEST_DIR" \
     GROVE_DB_NAME=app__feature \
     GROVE_REPO=app \
@@ -124,7 +124,7 @@ EOF
 
   run env \
     HOME="$TEST_HOME" \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     GROVE_PATH="$HOOK_TEST_DIR/worktree" \
     GROVE_REPO=app \
     GROVE_BRANCH=feature/test \
@@ -156,7 +156,7 @@ EOF
 
   run env \
     HOME="$TEST_HOME" \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     HOOK_TEST_DIR="$HOOK_TEST_DIR" \
     GROVE_PATH="$HOOK_TEST_DIR/worktree" \
     bash "$EXAMPLE_HOOKS/post-add.d/05-composer-install.sh"
@@ -164,7 +164,7 @@ EOF
 
   run env \
     HOME="$TEST_HOME" \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     HOOK_TEST_DIR="$HOOK_TEST_DIR" \
     GROVE_PATH="$HOOK_TEST_DIR/worktree" \
     bash "$EXAMPLE_HOOKS/post-add.d/08-run-migrations.sh"
@@ -174,7 +174,7 @@ EOF
   if [[ -f "$EXAMPLE_HOOKS/post-add.d/11-sanitise-emails.sh" ]]; then
     run env \
       HOME="$TEST_HOME" \
-      PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+      PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
       HOOK_TEST_DIR="$HOOK_TEST_DIR" \
       GROVE_PATH="$HOOK_TEST_DIR/worktree" \
       bash "$EXAMPLE_HOOKS/post-add.d/11-sanitise-emails.sh"
@@ -210,7 +210,7 @@ EOF
 
     run env \
       HOME="$TEST_HOME" \
-      PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+      PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
       HOOK_TEST_DIR="$HOOK_TEST_DIR" \
       GROVE_PATH="$HOOK_TEST_DIR/worktree" \
       GROVE_PHP_BIN="$HOOK_TEST_DIR/bin/php" \
@@ -229,7 +229,7 @@ EOF
   chmod +x "$HOOK_TEST_DIR/bin/php"
 
   run env \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     GROVE_PHP_BIN="$HOOK_TEST_DIR/missing-php" \
     bash -c 'source "$1/_lib/php-runtime.sh"; grove_php_bin' _ "$EXAMPLE_HOOKS"
 
@@ -257,7 +257,7 @@ EOF
 
     run env \
       HOME="$TEST_HOME" \
-      PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+      PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
       HOOK_TEST_DIR="$HOOK_TEST_DIR" \
       GROVE_PATH="$HOOK_TEST_DIR/worktree" \
       GROVE_PHP_BIN="$HOOK_TEST_DIR/bin/php" \
@@ -565,7 +565,7 @@ EOF
 exit 1
 EOF
   chmod +x "$HOOK_TEST_DIR/bin/install"
-  run env PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" GROVE_PATH="$HOOK_TEST_DIR/worktree" \
+  run env PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" GROVE_PATH="$HOOK_TEST_DIR/worktree" \
     bash "$EXAMPLE_HOOKS/post-add.d/01-copy-env.sh"
   [ "$status" -eq 1 ]
   [ ! -e "$HOOK_TEST_DIR/worktree/.env" ]
@@ -619,7 +619,7 @@ EOF
 
   run env \
     HOME="$TEST_HOME" \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     HOOK_TEST_DIR="$HOOK_TEST_DIR" \
     GROVE_REPO=app \
     GROVE_DB_NAME=app__feature \
@@ -648,7 +648,7 @@ EOF
   chmod +x "$HOOK_TEST_DIR/bin/herd"
 
   run env \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     GROVE_PATH="$HOOK_TEST_DIR/fix" \
     GROVE_REPO=repo \
     GROVE_URL=https://fix.test \
@@ -875,7 +875,7 @@ EOF
 
   run env \
     HOME="$TEST_HOME" \
-    PATH="$HOOK_TEST_DIR/bin:/usr/bin:/bin" \
+    PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     GROVE_PATH="$HOOK_TEST_DIR/worktree" \
     bash "$EXAMPLE_HOOKS/post-add.d/05-composer-install.sh"
 

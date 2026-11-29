@@ -211,7 +211,7 @@ HOOKEOF
 command -v composer >> '$HOOK_LOG'
 command -v grove-path-probe >> '$HOOK_LOG'"
 
-  HOME="$fake_home" PATH="$custom_bin:/usr/bin:/bin" run_hooks_isolated "post-add"
+  HOME="$fake_home" PATH="$custom_bin:$GROVE_TEST_BIN:/usr/bin:/bin" run_hooks_isolated "post-add"
   [ "$status" -eq 0 ]
 
   local hook_path composer_path herd_probe_path

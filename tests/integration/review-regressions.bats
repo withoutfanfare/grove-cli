@@ -21,7 +21,7 @@ teardown() {
 }
 
 grove_run() {
-  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="/usr/bin:/bin" \
+  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     zsh "$GROVE_ROOT/grove" "$@"
 }
 
@@ -106,7 +106,7 @@ printf '%s\n' "$*" >> "$HERD_ROOT/npm-calls"
 NPM
   chmod +x "$TEST_TEMP_DIR/bin/npm"
 
-  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" \
+  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     DB_URL=mysql://example.invalid/shared DB_DATABASE=shared \
     zsh "$GROVE_ROOT/grove" fresh demo feature/shared --force
 
@@ -123,7 +123,7 @@ NPM
   mkdir -p "$TEST_TEMP_DIR/bin"
   printf '#!/bin/sh\ntouch "%s/npm-ran"\nexit 1\n' "$TEST_TEMP_DIR" > "$TEST_TEMP_DIR/bin/npm"
   chmod +x "$TEST_TEMP_DIR/bin/npm"
-  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" \
+  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     zsh "$GROVE_ROOT/grove" fresh demo feature/assets
   [ "$status" -ne 0 ]
   [ -e "$TEST_TEMP_DIR/npm-ran" ]
@@ -597,7 +597,7 @@ exec /usr/bin/git "$@"
 GIT
   chmod +x "$TEST_TEMP_DIR/slowbin/git"
   local started=$SECONDS
-  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/slowbin:/usr/bin:/bin" \
+  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/slowbin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     GROVE_STATUS_TIMEOUT=2 zsh "$GROVE_ROOT/grove" ls demo --json
   [ "$status" -eq 0 ]
   [ $((SECONDS - started)) -lt 15 ]
@@ -617,7 +617,7 @@ GIT
   chmod +x "$TEST_TEMP_DIR/slowbin/git"
   local command
   for command in ls status; do
-    run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/slowbin:/usr/bin:/bin" \
+    run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/slowbin:$GROVE_TEST_BIN:/usr/bin:/bin" \
       GROVE_STATUS_TIMEOUT=2 zsh "$GROVE_ROOT/grove" "$command" demo --json
     [ "$status" -eq 0 ]
     OUTPUT="$output" python3 -c '
@@ -649,7 +649,7 @@ case "$*" in *"/stuck status"*) exec sleep 60 ;; esac
 exec /usr/bin/git "$@"
 GIT
   chmod +x "$TEST_TEMP_DIR/slowbin/git"
-  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/slowbin:/usr/bin:/bin" \
+  run --separate-stderr env HOME="$TEST_TEMP_DIR/home" PATH="$TEST_TEMP_DIR/slowbin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     GROVE_STATUS_TIMEOUT=2 zsh "$GROVE_ROOT/grove" dashboard
   [ "$status" -eq 0 ]
   printf '%s\n' "$output" | grep '(2 worktrees)' | grep -q '?'

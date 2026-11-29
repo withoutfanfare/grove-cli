@@ -67,7 +67,7 @@ run_zsh() {
 # needs, and a HOME with no ~/.local/bin or ~/.claude/bin in it.
 run_zsh_without_gate() {
   mkdir -p "$TEST_TEMP_DIR/nohome"
-  run env PATH="/usr/bin:/bin" GROVE_REMOVAL_CHECK_BIN="" HOME="$TEST_TEMP_DIR/nohome" \
+  run env PATH="$GROVE_TEST_BIN:/usr/bin:/bin" GROVE_REMOVAL_CHECK_BIN="" HOME="$TEST_TEMP_DIR/nohome" \
     zsh -c "source '$GATE_FNS'; $1"
 }
 
@@ -104,7 +104,7 @@ run_zsh_without_gate() {
 exit 0
 EOF
   chmod +x "$TEST_TEMP_DIR/custom-gate"
-  run env GROVE_REMOVAL_CHECK_BIN="$TEST_TEMP_DIR/custom-gate" PATH="/usr/bin:/bin" \
+  run env GROVE_REMOVAL_CHECK_BIN="$TEST_TEMP_DIR/custom-gate" PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     zsh -c "source '$GATE_FNS'; removal_check_binary"
   [ "$status" -eq 0 ]
   [[ "$output" == "$TEST_TEMP_DIR/custom-gate" ]]
@@ -264,7 +264,7 @@ run_cmd_rm() {
 @test "gate: a GROVE_REMOVAL_CHECK_BIN that is not executable refuses, never falling back" {
   # A permissive gate on PATH must not stand in for the one the user chose.
   stub_gate 0 "Safe to remove"
-  run env PATH="$STUB_BIN:/usr/bin:/bin" GROVE_REMOVAL_CHECK_BIN="$TEST_TEMP_DIR/missing-gate" \
+  run env PATH="$STUB_BIN:$GROVE_TEST_BIN:/usr/bin:/bin" GROVE_REMOVAL_CHECK_BIN="$TEST_TEMP_DIR/missing-gate" \
     zsh -c "source '$GATE_FNS'; removal_gate '$WT' || { print -r -- \"\$REPLY\"; exit 1; }"
   [ "$status" -ne 0 ]
   [[ "$output" == *"GROVE_REMOVAL_CHECK_BIN"*"not an executable"* ]]
@@ -274,7 +274,7 @@ run_cmd_rm() {
   setup_cmd_rm_harness
   mkdir -p "$TEST_TEMP_DIR/nohome"
 
-  run env PATH="/usr/bin:/bin" GROVE_REMOVAL_CHECK_BIN="" HOME="$TEST_TEMP_DIR/nohome" zsh -c "
+  run env PATH="$GROVE_TEST_BIN:/usr/bin:/bin" GROVE_REMOVAL_CHECK_BIN="" HOME="$TEST_TEMP_DIR/nohome" zsh -c "
     source '$RM_FNS'
     git_dir_for() { print -r -- '$GIT_DIR_FIXTURE'; }
     resolve_worktree_path() { print -r -- '$WT_FIXTURE'; }

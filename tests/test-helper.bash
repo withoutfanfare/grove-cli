@@ -9,6 +9,17 @@ export GROVE_ROOT
 setup_test_environment() {
   TEST_TEMP_DIR="$(mktemp -d)"
   export TEST_TEMP_DIR
+  export HOME="$TEST_TEMP_DIR/home" GROVE_TEST_BIN="$TEST_TEMP_DIR/guard-bin"
+  export HERD_CONFIG="$TEST_TEMP_DIR/herd-config" GROVE_SKIP_HERD=true
+  export GROVE_DB_HOST=grove-test.invalid DB_HOST=grove-test.invalid
+  mkdir -p "$HOME" "$GROVE_TEST_BIN"
+  # Never send Apple events, control the host Herd instance or connect to MySQL.
+  # Individual tests can place their recording stubs ahead of these defaults.
+  local program
+  for program in osascript herd mysql mysqldump; do
+    ln -s /usr/bin/false "$GROVE_TEST_BIN/$program"
+  done
+  export PATH="$GROVE_TEST_BIN:$PATH"
   export HERD_ROOT="$TEST_TEMP_DIR/Herd"
   mkdir -p "$HERD_ROOT"
 
