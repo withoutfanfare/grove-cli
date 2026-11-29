@@ -93,6 +93,14 @@ resolve_repo_arg() {
 }
 
 # cmd_code — Open a worktree in the configured editor
+editor_arguments() {
+  if command -v -- "$DEFAULT_EDITOR" >/dev/null 2>&1; then
+    reply=("$DEFAULT_EDITOR")
+  else
+    reply=("${(@Q)${(z)DEFAULT_EDITOR}}")
+  fi
+}
+
 cmd_code() {
   local repo="${1:-}"; local branch="${2:-}"
 
@@ -130,21 +138,22 @@ cmd_code() {
     error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
   [[ -d "$wt_path" ]] || die_wt_not_found "$repo" "$wt_path"
 
-  local editor="$DEFAULT_EDITOR"
+  local -a reply
+  editor_arguments
 
   # Detect available editor
-  if ! command -v "$editor" >/dev/null 2>&1; then
+  if ! command -v -- "${reply[1]}" >/dev/null 2>&1; then
     if command -v cursor >/dev/null 2>&1; then
-      editor="cursor"
+      reply=(cursor)
     elif command -v code >/dev/null 2>&1; then
-      editor="code"
+      reply=(code)
     else
       error_exit "IO_ERROR" "no editor found, install VS Code or Cursor, or set GROVE_EDITOR" 5
     fi
   fi
 
-  info "Opening in ${C_BOLD}$editor${C_RESET}..."
-  "$editor" "$wt_path"
+  info "Opening in ${C_BOLD}${(j: :)reply}${C_RESET}..."
+  "${reply[@]}" "$wt_path"
 }
 
 # cmd_open — Open a worktree's URL in the default browser
@@ -289,9 +298,10 @@ cmd_switch() {
     run_hooks "post-switch" "$repo" "$branch" "$wt_path" "$url" "$db_name" >&2
 
   # Open in editor (fully detached from subshell)
-  local editor="$DEFAULT_EDITOR"
-  if command -v "$editor" >/dev/null 2>&1; then
-    (nohup "$editor" "$wt_path" >/dev/null 2>&1 &)
+  local -a reply
+  editor_arguments
+  if command -v -- "${reply[1]}" >/dev/null 2>&1; then
+    (nohup "${reply[@]}" "$wt_path" >/dev/null 2>&1 &)
   fi
 
   # Open in browser (fully detached from subshell)

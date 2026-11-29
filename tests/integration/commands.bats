@@ -518,3 +518,21 @@ assert 'behind:6' in w['issues'] and 'changes:1' in w['issues'], w
   run_grove fetch --json
   [ "$status" -eq 0 ]
 }
+
+@test "code accepts a configured editor with arguments and preserves the worktree path" {
+  local seed="$TEST_TEMP_DIR/editor-seed" wt="$HERD_ROOT/space dir"
+  git init -qb main "$seed"
+  git -C "$seed" commit -qm init --allow-empty
+  git clone -q --bare "$seed" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" worktree add -q "$wt" main
+  cat > "$TEST_TEMP_DIR/editor" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$@" > "$TEST_TEMP_DIR/editor-args"
+STUB
+  chmod +x "$TEST_TEMP_DIR/editor"
+  printf 'DEFAULT_EDITOR="%s -n"\n' "$TEST_TEMP_DIR/editor" > "$GROVE_CONFIG"
+  run_grove code app main
+  [ "$status" -eq 0 ]
+  [ "$(head -1 "$TEST_TEMP_DIR/editor-args")" = -n ]
+  [ "$(tail -1 "$TEST_TEMP_DIR/editor-args")" = "$(cd "$wt" && pwd -P)" ]
+}
