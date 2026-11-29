@@ -45,10 +45,7 @@ _update_env_app_url() {
 _undo_worktree_add() {
   local git_dir="$1" wt_path="$2"
   [[ -n "$wt_path" ]] || return 0
-  if [[ -d "$wt_path" ]]; then
-    git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>/dev/null || /bin/rm -rf "$wt_path" 2>/dev/null
-  fi
-  git --git-dir="$git_dir" worktree prune 2>/dev/null || true
+  git --git-dir="$git_dir" worktree remove --force "$wt_path"
 }
 
 # _undo_herd_site — Retire a Herd site that was secured mid-operation.

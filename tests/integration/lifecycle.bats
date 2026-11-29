@@ -332,3 +332,16 @@ make_bare_with_worktree() {
   [ "$status" -eq 1 ]
   [[ "$output" == *app-current* && "$output" != *"unexpected git move"* ]]
 }
+
+@test "rolling back a new worktree keeps the index of an offline sibling" {
+  local bare="$TEST_TEMP_DIR/repo.git" wt="$TEST_TEMP_DIR/new"
+  make_bare_with_worktree "$bare" "$wt" "feature/new"
+  git --git-dir="$bare" worktree add -q --detach "$TEST_TEMP_DIR/offline" HEAD
+  local admin
+  admin=$(git -C "$TEST_TEMP_DIR/offline" rev-parse --absolute-git-dir)
+  mv "$TEST_TEMP_DIR/offline" "$TEST_TEMP_DIR/off-disk"
+  run_zsh "_undo_worktree_add '$bare' '$wt'"
+  [ "$status" -eq 0 ]
+  [ -f "$admin/index" ]
+  [ ! -e "$wt" ]
+}
