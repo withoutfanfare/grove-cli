@@ -111,6 +111,19 @@ identity() {
   [[ "$(identity check_branch_directory_match "$wt/feature-login" other app)" == mismatch\|* ]]
 }
 
+@test "M31 a custom folder name (--dir) matches until its branch is switched" {
+  git init -q -b main "$TEST_TEMP_DIR/seed"
+  git -C "$TEST_TEMP_DIR/seed" commit --allow-empty -qm seed
+  git clone -q --bare "$TEST_TEMP_DIR/seed" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" config core.logAllRefUpdates true
+  local short="$HERD_ROOT/app-worktrees/s1"
+  git --git-dir="$HERD_ROOT/app.git" worktree add -q -b feature/login "$short" main
+  git -C "$short" commit --allow-empty -qm work
+  [ "$(identity check_branch_directory_match "$short" feature/login app)" = ok ]
+  git -C "$short" switch -q -c other
+  [[ "$(identity check_branch_directory_match "$short" other app)" == mismatch\|* ]]
+}
+
 @test "M01 ownership check sees databases selected by a different registered repo" {
   for repo in first second; do
     git init -q -b main "$TEST_TEMP_DIR/$repo"

@@ -155,6 +155,16 @@ check_branch_directory_match() {
         print -r -- ok
         return 0
       fi
+      # A custom folder (--dir, or a repo with no per-worktree database) is still on the
+      # branch it was made for when its own HEAD log records no branch switch.
+      # shortcut: an empty or expired HEAD log (90 days idle) proves nothing, so it still warns.
+      local head_log
+      if [[ -d "$wt_path" ]] &&
+          head_log="$(git -C "$wt_path" reflog show --format=%gs HEAD 2>/dev/null)" &&
+          [[ -n "$head_log" && "$head_log" != *"checkout: moving from "* ]]; then
+        print -r -- ok
+        return 0
+      fi
       expected="$(site_name_for "$repo" "$actual_branch")" || return 1
       print -r -- "mismatch|$expected"
     fi
