@@ -500,3 +500,10 @@ assert 'behind:6' in w['issues'] and 'changes:1' in w['issues'], w
   [[ "$output" == *prune-plan*FLAGS* ]]
   [[ "$output" == *'horizon, logs, doctor, switch'* ]]
 }
+
+@test "config escapes protected branch patterns in JSON" {
+  printf '%s\n' "PROTECTED_BRANCHES='main feature\"x'" > "$GROVE_CONFIG"
+  run_grove config --json
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert "feature\"x" in json.load(sys.stdin)["data"]["protected_branches"]'
+}

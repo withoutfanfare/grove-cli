@@ -10840,7 +10840,9 @@ cmd_config() {
       local -a branches=("${=protected}")  # Split on whitespace
       local json_parts=()
       for b in "${branches[@]}"; do
-        [[ -n "$b" ]] && json_parts+=("\"$b\"")
+        [[ -n "$b" ]] || continue
+        json_escape "$b"
+        json_parts+=("\"$REPLY\"")
       done
       protected_json="[${(j:,:)json_parts}]"
     fi
