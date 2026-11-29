@@ -54,3 +54,32 @@ identity() {
   [ "$status" -ne 0 ]
 }
 
+@test "H07 JSON clone creates the requested initial worktree and reports partial failure" {
+  git init -q -b develop "$TEST_TEMP_DIR/seed"
+  git -C "$TEST_TEMP_DIR/seed" commit --allow-empty -qm seed
+  run --separate-stderr "$GROVE_ROOT/grove" clone "$TEST_TEMP_DIR/seed" good develop --json
+  [ "$status" -eq 0 ]
+  git --git-dir="$HERD_ROOT/good.git" worktree list --porcelain | grep -Fx 'branch refs/heads/develop'
+  python3 -c 'import json, sys; assert json.loads(sys.argv[1])["success"]' "$output"
+  run --separate-stderr "$GROVE_ROOT/grove" clone "$TEST_TEMP_DIR/seed" partial missing --json
+  [ "$status" -ne 0 ]
+  [ -e "$HERD_ROOT/partial.git/HEAD" ]
+  python3 -c 'import json, sys; r=json.loads(sys.argv[1]); assert not r["success"] and r["repo"] == "partial" and "cloned" in r["message"].lower()' "$output"
+}
+
+@test "L12 clone uses PATH git and honours the caller's SSH command" {
+  git init -q -b main "$TEST_TEMP_DIR/seed"
+  git -C "$TEST_TEMP_DIR/seed" commit --allow-empty -qm seed
+  export REAL_FIXTURE_GIT="$(command -v git)"
+  cat > "$TEST_TEMP_DIR/bin/git" <<'WRAPPER'
+#!/bin/sh
+printf '%s|%s\n' "$GIT_SSH_COMMAND" "$*" >> "$TEST_TEMP_DIR/git-calls"
+exec "$REAL_FIXTURE_GIT" "$@"
+WRAPPER
+  chmod +x "$TEST_TEMP_DIR/bin/git"
+  run env GIT_SSH_COMMAND=fixture-ssh "$GROVE_ROOT/grove" clone "$TEST_TEMP_DIR/seed" local-copy --json
+  [ "$status" -eq 0 ]
+  grep -Fq "fixture-ssh|clone --bare" "$TEST_TEMP_DIR/git-calls"
+  ! grep -Fq '/usr/bin/ssh|' "$TEST_TEMP_DIR/git-calls"
+}
+

@@ -5254,14 +5254,14 @@ cmd_add() {
   if [[ "$branch_on_remote" == true ]]; then
     # Branch already exists on remote, just set up tracking
     dim "  Branch already exists on remote - setting up tracking"
-    /usr/bin/git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null 2>&1 || true
+    git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null 2>&1 || true
   elif [[ "${GROVE_SKIP_PUSH:-}" == "true" ]]; then
     # The template asked for a local-only branch - leave pushing to the caller
     dim "  Skipping push (GROVE_SKIP_PUSH=true): git push -u origin $branch"
   else
     # New branch - push to remote
     info "Pushing new branch to remote..."
-    if GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git -C "$wt_path" push -u origin "${branch}:$branch" 2>/dev/null; then
+    if git -C "$wt_path" push -u origin "${branch}:$branch" 2>/dev/null; then
       ok "Remote branch created and tracking set"
     else
       dim "  Push failed (may need to push manually later): git push -u origin $branch"
@@ -5716,6 +5716,32 @@ cmd_register() {
   fi
 }
 
+_clone_requested_worktree() {
+  local git_dir="$1" repo="$2" initial_branch="$3"
+  if git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$initial_branch"; then
+    info "Creating worktree for ${C_GREEN}$initial_branch${C_RESET}..."
+    cmd_add "$repo" "$initial_branch" "origin/$initial_branch"
+  else
+    # Prefer the configured DEFAULT_BASE (normalised to origin/<name>), then
+    # fall back to the conventional staging → main → master ladder.
+    local base_branch=""
+    local default_base_name="${DEFAULT_BASE#origin/}"
+    if [[ -n "$default_base_name" ]] && git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$default_base_name" 2>/dev/null; then
+      base_branch="origin/$default_base_name"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
+      base_branch="origin/staging"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
+      base_branch="origin/main"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
+      base_branch="origin/master"
+    else
+      error_exit "BRANCH_NOT_FOUND" "branch '$initial_branch' not found on remote and no default base branch available" 3
+    fi
+    info "Creating new branch ${C_GREEN}$initial_branch${C_RESET} from $base_branch..."
+    cmd_add "$repo" "$initial_branch" "$base_branch"
+  fi
+}
+
 # cmd_clone — Clone a repository as a bare repo and optionally create an initial worktree
 cmd_clone() {
   local url="${1:-}"; local repo="${2:-}"; local initial_branch="${3:-}"
@@ -5732,12 +5758,12 @@ cmd_clone() {
 
   local git_dir; git_dir="$(git_dir_for "$repo")"
 
-  [[ ! -d "$git_dir" ]] || error_exit "REPO_EXISTS" "bare repo already exists at '$git_dir'" 3
+  [[ ! -e "$git_dir" && ! -L "$git_dir" ]] || error_exit "REPO_EXISTS" "bare repo already exists at '$git_dir'" 3
 
   # For JSON output, capture errors and output structured response
   if [[ "$JSON_OUTPUT" == true ]]; then
     local clone_output clone_exit=0
-    clone_output=$(GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git clone --bare "$url" "$git_dir" 2>&1) || clone_exit=$?
+    clone_output=$(git clone --bare "$url" "$git_dir" 2>&1) || clone_exit=$?
 
     if [[ $clone_exit -ne 0 ]]; then
       json_escape "$repo"; local _je_repo="$REPLY"
@@ -5748,15 +5774,27 @@ cmd_clone() {
     fi
 
     # Configure fetch to get all branches
-    /usr/bin/git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+    git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
 
     # Fetch all branches (ignore errors for JSON - already cloned)
-    GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git --git-dir="$git_dir" fetch --all --prune 2>/dev/null || true
+    git --git-dir="$git_dir" fetch --all --prune 2>/dev/null || true
 
+    local created=true message="Repository cloned successfully"
+    if [[ -n "$initial_branch" ]]; then
+      if ( _clone_requested_worktree "$git_dir" "$repo" "$initial_branch" ) >&2 &&
+          [[ -n "$(resolve_worktree_path "$repo" "$initial_branch")" ]]; then
+        message="Repository cloned and worktree created for '$initial_branch'"
+      else
+        created=false
+        message="Repository cloned, but the initial worktree for '$initial_branch' could not be created"
+      fi
+    fi
     json_escape "$repo"; local _je_repo2="$REPLY"
     json_escape "$git_dir"; local _je_dir2="$REPLY"
-    print -r -- "{\"success\": true, \"repo\": \"$_je_repo2\", \"path\": \"$_je_dir2\", \"message\": \"Repository cloned successfully\"}"
-    return 0
+    json_escape "$message"
+    print -r -- "{\"success\": $created, \"repo\": \"$_je_repo2\", \"path\": \"$_je_dir2\", \"message\": \"$REPLY\"}"
+    [[ "$created" == true ]]
+    return $?
   fi
 
   # Non-JSON output (original behaviour)
@@ -5767,14 +5805,14 @@ cmd_clone() {
   transaction_start
 
   info "Cloning ${C_CYAN}$url${C_RESET} as bare repo..."
-  GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git clone --bare "$url" "$git_dir"
+  git clone --bare "$url" "$git_dir"
   transaction_register _undo_clone "$git_dir"
 
   # Configure fetch to get all branches
-  /usr/bin/git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+  git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
 
   info "Fetching all branches..."
-  with_retry 3 env GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git --git-dir="$git_dir" fetch --all --prune || \
+  with_retry 3 git --git-dir="$git_dir" fetch --all --prune || \
     error_exit "GIT_ERROR" "failed to fetch branches after 3 attempts" 4
 
   # Bare repo is complete — commit so the clone survives even if a later
@@ -5784,40 +5822,17 @@ cmd_clone() {
   print -r -- ""
   ok "Bare repo created at ${C_CYAN}$git_dir${C_RESET}"
 
-  # If specific branch requested, create worktree for it
   if [[ -n "$initial_branch" ]]; then
-    print -r -- ""
-    if /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$initial_branch"; then
-      info "Creating worktree for ${C_GREEN}$initial_branch${C_RESET}..."
-      cmd_add "$repo" "$initial_branch" "origin/$initial_branch"
-    else
-      # Prefer the configured DEFAULT_BASE (normalised to origin/<name>), then
-      # fall back to the conventional staging → main → master ladder.
-      local base_branch=""
-      local default_base_name="${DEFAULT_BASE#origin/}"
-      if [[ -n "$default_base_name" ]] && /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$default_base_name" 2>/dev/null; then
-        base_branch="origin/$default_base_name"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
-        base_branch="origin/staging"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
-        base_branch="origin/main"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
-        base_branch="origin/master"
-      else
-        error_exit "BRANCH_NOT_FOUND" "branch '$initial_branch' not found on remote and no default base branch available" 3
-      fi
-      info "Creating new branch ${C_GREEN}$initial_branch${C_RESET} from $base_branch..."
-      cmd_add "$repo" "$initial_branch" "$base_branch"
-    fi
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
+    _clone_requested_worktree "$git_dir" "$repo" "$initial_branch"
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
     print -r -- ""
     info "Found staging branch - creating worktree..."
     cmd_add "$repo" "staging" "origin/staging"
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
     print -r -- ""
     info "Found main branch - creating worktree..."
     cmd_add "$repo" "main" "origin/main"
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
     print -r -- ""
     info "Found master branch - creating worktree..."
     cmd_add "$repo" "master" "origin/master"
