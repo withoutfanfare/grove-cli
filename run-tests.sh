@@ -50,7 +50,7 @@ run_shellcheck() {
   if command -v zsh >/dev/null 2>&1; then
     info "Parse-checking zsh sources (zsh -n)..."
     local zfile
-    for zfile in "$SCRIPT_DIR/grove" "$SCRIPT_DIR/build.sh"; do
+    for zfile in "$SCRIPT_DIR/grove" "$SCRIPT_DIR/build.sh" "$SCRIPT_DIR"/lib/*.sh "$SCRIPT_DIR"/lib/commands/*.sh; do
       [[ -f "$zfile" ]] || continue
       if zsh -n "$zfile" 2>&1; then
         echo -e "  ${GREEN}✔${NC} ${zfile##*/}"
@@ -60,6 +60,8 @@ run_shellcheck() {
       fi
     done
   fi
+
+  python3 "$TESTS_DIR/lint-zsh-sources.py" "$SCRIPT_DIR/lib" || failed=1
 
   if ! check_shellcheck; then
     warn "shellcheck NOT INSTALLED - bash static analysis SKIPPED (not run)"

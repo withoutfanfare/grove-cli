@@ -19,3 +19,21 @@ load '../test-helper'
     false
   fi
 }
+
+@test "source lint catches refspec expansion, loop declarations and noclobber rewrites" {
+  local root="$BATS_TEST_TMPDIR/lib"
+  mkdir "$root"
+  cat > "$root/example.sh" <<'ZSH'
+example() {
+  local tmp
+  tmp="$(mktemp)"
+  for repo in a b; do
+    local value; value="$repo"
+    print -r -- "$repo:refs/heads/base" > "$tmp"
+  done
+}
+ZSH
+  run python3 "$GROVE_ROOT/tests/lint-zsh-sources.py" "$root"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *refspec* && "$output" == *loop* && "$output" == *noclobber* ]]
+}

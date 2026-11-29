@@ -720,7 +720,7 @@ cmd_services_remove() {
   # 'my.app' also match 'myXapp', removing the wrong entry.
   local tmp
   tmp="$(mktemp "${GROVE_SERVICES_CONF}.tmp.XXXXXX")" || return 1
-  if ! awk -v prefix="${name}|" 'substr($0, 1, length(prefix)) != prefix' "$GROVE_SERVICES_CONF" > "$tmp" ||
+  if ! awk -v prefix="${name}|" 'substr($0, 1, length(prefix)) != prefix' "$GROVE_SERVICES_CONF" >| "$tmp" ||
      ! mv "$tmp" "$GROVE_SERVICES_CONF"; then
     rm -f "$tmp"
     warn "Could not update service registry"
