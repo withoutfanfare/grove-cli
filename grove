@@ -13536,18 +13536,24 @@ def main():
         if directory == recovery or directory in recovery.parents:
             raise ValueError("Recovery directory would be inside the worktree")
         recovery.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=recovery, prefix=directory.name[:80] + "-", suffix=".tar.gz", delete=False) as out:
-            archive = Path(out.name)
+        with tempfile.NamedTemporaryFile(dir=recovery, prefix=directory.name[:80] + "-", suffix=".tar.gz.partial", delete=False) as out:
+            partial = Path(out.name)
+            archive = partial.with_suffix("")
             try:
                 # Prefix names and use NUL delimiters. Tar preserves symlinks without following them.
                 subprocess.run(["tar", "-czf", "-", "--no-recursion", "--null", "-T", "-"],
                                cwd=directory, input=b"".join(b"./" + os.fsencode(name) + b"\0" for name in files),
                                stdout=out, check=True)
                 os.fsync(out.fileno())
-                check_archive(archive, directory, files)
-            except BaseException:
-                archive.unlink()
-                raise
+                check_archive(partial, directory, files)
+                os.link(partial, archive)  # Publish a complete archive without replacing an older one.
+            finally:
+                partial.unlink()
+        directory_fd = os.open(recovery, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     print(receipt(digest, archive))
     if archive:
         print(archive)

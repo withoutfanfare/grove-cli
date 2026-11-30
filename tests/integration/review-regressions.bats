@@ -835,3 +835,35 @@ PY
   [ -d "$wt" ]
   [ ! -e "$HOME/.grove/recovery" ]
 }
+
+@test "mixed cleanup removes 20 ready worktrees and retains one draft and every local branch" {
+  export GROVE_REMOVAL_CHECK_BIN=''
+  local root="$HERD_ROOT/demo-worktrees"
+  local -a ready=()
+  local number topic
+  for number in {1..21}; do add_worktree "topic-$number" "topic-$number"; done
+  git --git-dir="$HERD_ROOT/demo.git" update-ref refs/remotes/origin/main "$(git -C "$root/topic-1" rev-parse HEAD)"
+  printf 'local/\n' >> "$(git -C "$root/topic-1" rev-parse --git-path info/exclude)"
+  mkdir "$root/topic-1/local"
+  printf 'saved settings' > "$root/topic-1/local/settings"
+  printf 'unfinished' > "$root/topic-21/draft"
+  for number in {1..21}; do
+    topic="topic-$number"
+    grove_run removal-check demo "$topic" --keep-ignored --json
+    [ "$status" -eq 0 ]
+    if [[ "$output" == *'"verdict":"clear"'* ]]; then ready+=("$topic"); fi
+  done
+  [ "${#ready[@]}" -eq 20 ]
+  for topic in "${ready[@]}"; do
+    grove_run rm demo "$topic" --keep-ignored --json
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"branch_deleted": false'* ]]
+    [ ! -e "$root/$topic" ]
+    git --git-dir="$HERD_ROOT/demo.git" show-ref --verify --quiet "refs/heads/$topic"
+  done
+  [ "$(cat "$root/topic-21/draft")" = unfinished ]
+  git --git-dir="$HERD_ROOT/demo.git" show-ref --verify --quiet refs/heads/topic-21
+  local archives=("$HOME"/.grove/recovery/ignored/*.tar.gz)
+  [ "${#archives[@]}" -eq 1 ]
+  [ "$(tar -xOzf "${archives[0]}" ./local/settings)" = 'saved settings' ]
+}
