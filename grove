@@ -49,6 +49,7 @@ JSON_OUTPUT=false
 PRETTY_JSON=false
 DRY_RUN=false
 DELETE_BRANCH=false
+KEEP_IGNORED=false
 RM_PATH=""
 DROP_DB=false
 NO_BACKUP=false
@@ -5081,7 +5082,9 @@ removal_gate() {
   fi
 
   local verdict=""
-  verdict="$("$gate" "$wt_path" 2>&1)" && return 0
+  local -a flags=()
+  [[ "$gate" == bundled_removal_check && "${KEEP_IGNORED:-false}" == true ]] && flags+=(--keep-ignored)
+  verdict="$("$gate" "$wt_path" "${flags[@]}" 2>&1)" && return 0
   REPLY="$verdict"
   return 1
 }
@@ -5551,6 +5554,7 @@ cmd_rm() {
       print -r -- "  1. Removal check: ${C_YELLOW}blocked${C_RESET}"
       print -r -- "${C_YELLOW}$REPLY${C_RESET}"
     fi
+    [[ "${KEEP_IGNORED:-false}" != true ]] || print -r -- "     Archive ignored files in ~/.grove/recovery/ignored before removal"
     print -r -- "  2. Run pre-rm hooks:"
     run_hooks "pre-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" ||
       print -r -- "     ${C_YELLOW}a pre-rm hook would stop the removal${C_RESET}"
@@ -5591,9 +5595,19 @@ cmd_rm() {
     accepted_removal_verdict="$REPLY"
   fi
 
+  local archive_path='' archive_receipt='' recovery_output
+  if [[ "${KEEP_IGNORED:-false}" == true ]]; then
+    if ! recovery_output="$(bundled_ignored_archive save "$wt_path" 2>&1)"; then
+      error_exit "RECOVERY_FAILED" "$recovery_output" 5
+    fi
+    archive_receipt="${recovery_output%%$'\n'*}"
+    [[ "$recovery_output" != "$archive_receipt" ]] && archive_path="${recovery_output#*$'\n'}"
+    [[ -z "$archive_path" ]] || info "Ignored files archived to $archive_path"
+  fi
+
   # Run pre-rm hooks
   if ! run_hooks "pre-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"; then
-    error_exit "HOOK_FAILED" "pre-rm hook failed, aborting" 5
+    error_exit "HOOK_FAILED" "pre-rm hook failed, aborting${archive_path:+. Ignored files saved to $archive_path}" 5
   fi
 
   # Hooks may create work or allow a new agent session to start. A previous
@@ -5601,7 +5615,13 @@ cmd_rm() {
   if ! removal_gate "$wt_path"; then
     # A live lease's "last seen HH:MM" ticks on by itself; that is not a new loss.
     [[ -n "$accepted_removal_verdict" && "${REPLY//last seen [0-9][0-9]:[0-9][0-9]/}" == "${accepted_removal_verdict//last seen [0-9][0-9]:[0-9][0-9]/}" ]] ||
-      error_exit "REMOVAL_BLOCKED" "$REPLY" 6
+      error_exit "REMOVAL_BLOCKED" "$REPLY${archive_path:+. Ignored files saved to $archive_path}" 6
+  fi
+
+  if [[ "${KEEP_IGNORED:-false}" == true ]]; then
+    if ! recovery_output="$(bundled_ignored_archive verify "$wt_path" "$archive_receipt" "$archive_path" 2>&1)"; then
+      error_exit "RECOVERY_FAILED" "$recovery_output${archive_path:+ Recovery archive: $archive_path}" 5
+    fi
   fi
 
   info "Removing worktree ${C_CYAN}$wt_path${C_RESET}"
@@ -5627,16 +5647,16 @@ cmd_rm() {
             error_exit "GIT_ERROR" "could not unregister the removed worktree '$wt_path'" 4
         fi
       else
-        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
+        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output${archive_path:+. Ignored files saved to $archive_path}" 4
       fi
     fi
   else
     remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove "$wt_path" 2>&1)" || {
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
         warn "Directory contains untracked files - use -f to force removal"
-        error_exit "GIT_ERROR" "worktree directory not empty" 4
+        error_exit "GIT_ERROR" "worktree directory not empty${archive_path:+. Ignored files saved to $archive_path}" 4
       else
-        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
+        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output${archive_path:+. Ignored files saved to $archive_path}" 4
       fi
     }
   fi
@@ -5670,7 +5690,8 @@ cmd_rm() {
     # so we report what was asked for, not a result we cannot verify.
     local _je_branch_deleted; _je_branch_deleted="$(to_json_bool "$branch_deleted")"
     local _je_db_requested; _je_db_requested="$(to_json_bool "$DROP_DB")"
-    format_json "{\"success\": true, \"repo\": \"$_je_repo\", \"branch\": \"$_je_branch\", \"path\": \"$_je_path\", \"branch_deleted\": $_je_branch_deleted, \"db_drop_requested\": $_je_db_requested}"
+    json_escape "$archive_path"; local archive_json="$REPLY"
+    format_json "{\"success\": true, \"repo\": \"$_je_repo\", \"branch\": \"$_je_branch\", \"path\": \"$_je_path\", \"ignored_archive\": \"$archive_json\", \"branch_deleted\": $_je_branch_deleted, \"db_drop_requested\": $_je_db_requested}"
   else
     ok "Worktree removed"
     print -r -- ""
@@ -13003,25 +13024,38 @@ cmd_removal_check() {
     wt_path="$(resolve_worktree_path "$repo" "$branch")" || error_exit WORKTREE_NOT_FOUND "no matching worktree registered for '$repo' branch '$branch'" 3
   fi
   local -a check_rows=()
-  if ! removal_gate "$wt_path"; then
-    verdict=blocked; message="$REPLY"
-    [[ "$message" == *Unknown* || "$message" == *'cannot be ruled out'* ]] && verdict=unknown
-  fi
-  json_escape "$message"; local gate_message="$REPLY"
-  check_rows+=("{\"id\":\"removal_gate\",\"label\":\"Removal gate\",\"state\":\"$verdict\",\"message\":\"$gate_message\"}")
-  local selected_gate helper_json detail_rows
+  local selected_gate helper_json detail_rows gate_status=0
   selected_gate="$(removal_check_binary)" || selected_gate=''
   if [[ "$selected_gate" == bundled_removal_check ]]; then
-    helper_json="$(bundled_removal_check "$wt_path" --json)" || true
-    detail_rows="$(print -r -- "$helper_json" | python3 -I -c 'import json,sys;print(",".join(json.dumps(c) for c in json.load(sys.stdin)["checks"]))')" || detail_rows=''
-    if [[ -n "$detail_rows" ]]; then
+    # The bundled helper's exit code and JSON describe the same observation.
+    local -a flags=()
+    [[ "${KEEP_IGNORED:-false}" == true ]] && flags+=(--keep-ignored)
+    helper_json="$(bundled_removal_check "$wt_path" --json "${flags[@]}")" || gate_status=$?
+    case "$gate_status" in
+      0) verdict=clear ;;
+      1) verdict=blocked ;;
+      *) verdict=unknown ;;
+    esac
+    if detail_rows="$(print -r -- "$helper_json" | python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+checks = data["checks"]
+if data["verdict"] != sys.argv[1] or not checks:
+    sys.exit(1)
+print(",".join(json.dumps(c) for c in checks))
+' "$verdict")"; then
       check_rows+=("$detail_rows")
-      local detailed_verdict
-      detailed_verdict="$(print -r -- "$helper_json" | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["verdict"])')" || detailed_verdict=unknown
-      [[ "$detailed_verdict" != clear ]] && verdict="$detailed_verdict"
     else
       verdict=unknown
+      check_rows+=('{"id":"removal_gate","label":"Removal check","state":"unknown","message":"The removal checker returned an incomplete result"}')
     fi
+  else
+    if ! removal_gate "$wt_path"; then
+      verdict=blocked; message="$REPLY"
+      [[ "$message" == *Unknown* || "$message" == *'cannot be ruled out'* ]] && verdict=unknown
+    fi
+    json_escape "$message"
+    check_rows+=("{\"id\":\"removal_gate\",\"label\":\"Removal gate\",\"state\":\"$verdict\",\"message\":\"$REPLY\"}")
   fi
   local site_state=clear protection_state=clear database_state=clear
   local site_message="No current-site link selects this worktree"
@@ -13129,9 +13163,10 @@ def unborn(directory: str) -> bool:
     return verify.returncode != 0 and bool(head_ref(directory))
 
 
-def uncommitted(directory: str):
+def uncommitted(directory: str, keep_ignored=False):
     # Explicit flags: user config such as status.showUntrackedFiles=no must not hide work.
-    status = git(directory, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
+    ignored = [] if keep_ignored else ["--ignored"]
+    status = git(directory, "status", "--porcelain", "--untracked-files=all", *ignored, "--ignore-submodules=none")
     changes = status.splitlines()
     entries = git(directory, "ls-files", "-v", "-z").split("\0")
     hidden = [entry[2:] for entry in entries if entry and (entry[0] == "S" or entry[0].islower())]
@@ -13143,6 +13178,11 @@ def uncommitted(directory: str):
             for start in range(0, len(hidden), 32):
                 changes.extend(git(directory, "--literal-pathspecs", "diff", "--no-ext-diff",
                                    "--name-status", "HEAD", "--", *hidden[start:start + 32], env=env).splitlines())
+    ignored_paths = [line[3:] for line in changes if line.startswith("!! ")]
+    if ignored_paths:
+        changes = [line for line in changes if not line.startswith("!! ")]
+        changes.extend([f"{len(ignored_paths)} Git-ignored files. Choose Keep ignored files to archive them.",
+                        *listing(ignored_paths, indent="")])
     return changes
 
 
@@ -13194,7 +13234,7 @@ def live_lease(directory: str):
     return f"{lease.get('tool', '?')} session {short}, last seen {seen}"
 
 
-def assess(directory):
+def assess(directory, keep_ignored=False):
     checks = []
     def check(name, label, query):
         try:
@@ -13229,7 +13269,7 @@ def assess(directory):
             return None
         return "Locked" + (f" ({reason})" if reason else "") + "; unlock it first (grove unlock <repo> <branch>, or git worktree unlock)"
     check("worktree_lock", "Worktree lock", worktree_lock)
-    check("uncommitted", "Uncommitted work", lambda: "\n".join(listing(uncommitted(directory), indent="")))
+    check("uncommitted", "Uncommitted work", lambda: "\n".join(listing(uncommitted(directory, keep_ignored), indent="")))
     check("unsaved_commits", "Commit coverage in local remote-tracking refs", lambda: "\n".join(listing(unsaved_commits(directory), indent="")))
     check("lease", "Live agent lease", lambda: live_lease(directory))
     verdict = "unknown" if any(c["state"] == "unknown" for c in checks) else "blocked" if any(c["state"] == "blocked" for c in checks) else "clear"
@@ -13237,9 +13277,9 @@ def assess(directory):
 
 
 def main() -> int:
-    args = [arg for arg in sys.argv[1:] if arg != "--json"]
+    args = [arg for arg in sys.argv[1:] if arg not in ("--json", "--keep-ignored")]
     directory = os.path.abspath(args[0] if args else os.getcwd())
-    result = assess(directory)
+    result = assess(directory, "--keep-ignored" in sys.argv)
     if "--json" in sys.argv:
         print(json.dumps(result))
     else:
@@ -13413,6 +13453,114 @@ if __name__ == "__main__":
 
 GROVE_PYTHON_HELPER
 }
+bundled_ignored_archive() { python3 -I - "$@" <<'GROVE_PYTHON_HELPER'
+"""Preserve Git-ignored files and verify the same snapshot just before removal."""
+import gzip
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+def signature(path):
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def inventory(directory):
+    output = subprocess.check_output(["git", "--no-optional-locks", "-C", directory, "ls-files",
+                                      "--others", "--ignored", "--exclude-standard", "-z"])
+    names = sorted(filter(None, output.split(b"\0")))
+    digest = hashlib.sha256()
+    files = {}
+    for name in names:
+        relative = Path(os.fsdecode(name))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("Unexpected path in ignored-file list")
+        metadata = signature(directory / relative)
+        if not (stat.S_ISREG(metadata[2]) or stat.S_ISLNK(metadata[2])):
+            raise ValueError(f"Cannot archive special file or nested checkout: {relative}")
+        files[relative] = metadata
+        digest.update(name + b"\0" + repr(metadata).encode() + b"\0")
+    return files, digest.hexdigest()
+
+
+def receipt(digest, archive):
+    # Bind the observation to the completed archive as well as the original files.
+    metadata = signature(archive) if archive else ()
+    return hashlib.sha256((digest + repr(metadata)).encode()).hexdigest()
+
+
+def check_archive(archive, directory, files):
+    found = set()
+    with gzip.open(archive, "rb") as stream, tarfile.open(fileobj=stream, mode="r|") as saved:
+        for entry in saved:
+            name = Path(entry.name)
+            if name not in files:
+                continue  # Some systems also store filesystem metadata as separate entries.
+            dev, inode, mode, size, *_ = files[name]
+            if entry.islnk():
+                target = Path(entry.linkname)
+                valid = target in found and files[target][:2] == (dev, inode)
+            elif stat.S_ISLNK(mode):
+                valid = entry.issym() and entry.linkname == os.readlink(directory / name)
+            else:
+                valid = entry.isfile() and entry.size == size
+            if not valid:
+                raise ValueError(f"Recovery archive does not match {name}")
+            found.add(name)
+        while stream.read(1024 * 1024):
+            pass  # Verify the gzip checksum even beyond tar's end marker.
+    if found != files.keys():
+        raise ValueError("Recovery archive is missing ignored files")
+
+
+def main():
+    action, worktree, *args = sys.argv[1:]
+    directory = Path(worktree).resolve()
+    files, digest = inventory(directory)
+    if action == "verify":
+        expected, path = args
+        if receipt(digest, Path(path) if path else None) != expected:
+            raise ValueError("Ignored files or their recovery archive changed. Check again before deleting.")
+        return
+    if action != "save":
+        raise ValueError("Unknown recovery action")
+    archive = None
+    if files:
+        recovery = (Path.home() / ".grove/recovery/ignored").resolve()
+        if directory == recovery or directory in recovery.parents:
+            raise ValueError("Recovery directory would be inside the worktree")
+        recovery.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=recovery, prefix=directory.name[:80] + "-", suffix=".tar.gz", delete=False) as out:
+            archive = Path(out.name)
+            try:
+                # Prefix names and use NUL delimiters. Tar preserves symlinks without following them.
+                subprocess.run(["tar", "-czf", "-", "--no-recursion", "--null", "-T", "-"],
+                               cwd=directory, input=b"".join(b"./" + os.fsencode(name) + b"\0" for name in files),
+                               stdout=out, check=True)
+                os.fsync(out.fileno())
+                check_archive(archive, directory, files)
+            except BaseException:
+                archive.unlink()
+                raise
+    print(receipt(digest, archive))
+    if archive:
+        print(archive)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, EOFError, tarfile.TarError, subprocess.SubprocessError) as error:
+        sys.exit(f"Ignored-file recovery failed: {error}")
+
+GROVE_PYTHON_HELPER
+}
 # 99-main.sh - Main entry point, usage, and flag parsing
 
 usage() {
@@ -13512,6 +13660,7 @@ usage() {
   print -r -- "  ${C_YELLOW}--allow-protected${C_RESET}    Allow removing a protected branch's worktree, nothing else (with rm)"
   print -r -- "  ${C_YELLOW}--delete-branch${C_RESET}      Delete branch when removing worktree"
   print -r -- "  ${C_YELLOW}--path=<path>${C_RESET}        Remove a detached worktree by its folder (with rm)"
+  print -r -- "  ${C_YELLOW}--keep-ignored${C_RESET}       Archive ignored files before removing a worktree"
   print -r -- "  ${C_YELLOW}--drop-db${C_RESET}            Drop database when removing worktree"
   print -r -- "  ${C_YELLOW}--no-backup${C_RESET}          Skip database backup when removing worktree"
   print -r -- "  ${C_YELLOW}--no-cache${C_RESET}           Bypass fetch cache (always fetch fresh)"
@@ -13657,6 +13806,7 @@ parse_flags() {
       -i|--interactive) INTERACTIVE=true ;;
       --json) JSON_OUTPUT=true ;;
       --delete-branch) DELETE_BRANCH=true ;;
+      --keep-ignored) KEEP_IGNORED=true ;;
       --drop-db) DROP_DB=true ;;
       --path=*) RM_PATH="${1#--path=}" ;;
       --no-backup) NO_BACKUP=true ;;
@@ -13780,6 +13930,11 @@ main() {
       add|rm|clean|help|"") ;;
       *) die "--dry-run is not supported by 'grove $cmd' (only add, rm and clean)" ;;
     esac
+  fi
+
+  if [[ "$KEEP_IGNORED" == true ]]; then
+    [[ "$cmd" == rm || "$cmd" == removal-check ]] || die "--keep-ignored applies only to rm and removal-check"
+    [[ "$FORCE" != true ]] || die "--keep-ignored cannot be combined with force"
   fi
 
   # Handle interactive mode for add command

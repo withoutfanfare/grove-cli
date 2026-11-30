@@ -32,25 +32,38 @@ cmd_removal_check() {
     wt_path="$(resolve_worktree_path "$repo" "$branch")" || error_exit WORKTREE_NOT_FOUND "no matching worktree registered for '$repo' branch '$branch'" 3
   fi
   local -a check_rows=()
-  if ! removal_gate "$wt_path"; then
-    verdict=blocked; message="$REPLY"
-    [[ "$message" == *Unknown* || "$message" == *'cannot be ruled out'* ]] && verdict=unknown
-  fi
-  json_escape "$message"; local gate_message="$REPLY"
-  check_rows+=("{\"id\":\"removal_gate\",\"label\":\"Removal gate\",\"state\":\"$verdict\",\"message\":\"$gate_message\"}")
-  local selected_gate helper_json detail_rows
+  local selected_gate helper_json detail_rows gate_status=0
   selected_gate="$(removal_check_binary)" || selected_gate=''
   if [[ "$selected_gate" == bundled_removal_check ]]; then
-    helper_json="$(bundled_removal_check "$wt_path" --json)" || true
-    detail_rows="$(print -r -- "$helper_json" | python3 -I -c 'import json,sys;print(",".join(json.dumps(c) for c in json.load(sys.stdin)["checks"]))')" || detail_rows=''
-    if [[ -n "$detail_rows" ]]; then
+    # The bundled helper's exit code and JSON describe the same observation.
+    local -a flags=()
+    [[ "${KEEP_IGNORED:-false}" == true ]] && flags+=(--keep-ignored)
+    helper_json="$(bundled_removal_check "$wt_path" --json "${flags[@]}")" || gate_status=$?
+    case "$gate_status" in
+      0) verdict=clear ;;
+      1) verdict=blocked ;;
+      *) verdict=unknown ;;
+    esac
+    if detail_rows="$(print -r -- "$helper_json" | python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+checks = data["checks"]
+if data["verdict"] != sys.argv[1] or not checks:
+    sys.exit(1)
+print(",".join(json.dumps(c) for c in checks))
+' "$verdict")"; then
       check_rows+=("$detail_rows")
-      local detailed_verdict
-      detailed_verdict="$(print -r -- "$helper_json" | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["verdict"])')" || detailed_verdict=unknown
-      [[ "$detailed_verdict" != clear ]] && verdict="$detailed_verdict"
     else
       verdict=unknown
+      check_rows+=('{"id":"removal_gate","label":"Removal check","state":"unknown","message":"The removal checker returned an incomplete result"}')
     fi
+  else
+    if ! removal_gate "$wt_path"; then
+      verdict=blocked; message="$REPLY"
+      [[ "$message" == *Unknown* || "$message" == *'cannot be ruled out'* ]] && verdict=unknown
+    fi
+    json_escape "$message"
+    check_rows+=("{\"id\":\"removal_gate\",\"label\":\"Removal gate\",\"state\":\"$verdict\",\"message\":\"$REPLY\"}")
   fi
   local site_state=clear protection_state=clear database_state=clear
   local site_message="No current-site link selects this worktree"

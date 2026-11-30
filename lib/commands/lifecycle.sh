@@ -455,6 +455,7 @@ cmd_rm() {
       print -r -- "  1. Removal check: ${C_YELLOW}blocked${C_RESET}"
       print -r -- "${C_YELLOW}$REPLY${C_RESET}"
     fi
+    [[ "${KEEP_IGNORED:-false}" != true ]] || print -r -- "     Archive ignored files in ~/.grove/recovery/ignored before removal"
     print -r -- "  2. Run pre-rm hooks:"
     run_hooks "pre-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" ||
       print -r -- "     ${C_YELLOW}a pre-rm hook would stop the removal${C_RESET}"
@@ -495,9 +496,19 @@ cmd_rm() {
     accepted_removal_verdict="$REPLY"
   fi
 
+  local archive_path='' archive_receipt='' recovery_output
+  if [[ "${KEEP_IGNORED:-false}" == true ]]; then
+    if ! recovery_output="$(bundled_ignored_archive save "$wt_path" 2>&1)"; then
+      error_exit "RECOVERY_FAILED" "$recovery_output" 5
+    fi
+    archive_receipt="${recovery_output%%$'\n'*}"
+    [[ "$recovery_output" != "$archive_receipt" ]] && archive_path="${recovery_output#*$'\n'}"
+    [[ -z "$archive_path" ]] || info "Ignored files archived to $archive_path"
+  fi
+
   # Run pre-rm hooks
   if ! run_hooks "pre-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"; then
-    error_exit "HOOK_FAILED" "pre-rm hook failed, aborting" 5
+    error_exit "HOOK_FAILED" "pre-rm hook failed, aborting${archive_path:+. Ignored files saved to $archive_path}" 5
   fi
 
   # Hooks may create work or allow a new agent session to start. A previous
@@ -505,7 +516,13 @@ cmd_rm() {
   if ! removal_gate "$wt_path"; then
     # A live lease's "last seen HH:MM" ticks on by itself; that is not a new loss.
     [[ -n "$accepted_removal_verdict" && "${REPLY//last seen [0-9][0-9]:[0-9][0-9]/}" == "${accepted_removal_verdict//last seen [0-9][0-9]:[0-9][0-9]/}" ]] ||
-      error_exit "REMOVAL_BLOCKED" "$REPLY" 6
+      error_exit "REMOVAL_BLOCKED" "$REPLY${archive_path:+. Ignored files saved to $archive_path}" 6
+  fi
+
+  if [[ "${KEEP_IGNORED:-false}" == true ]]; then
+    if ! recovery_output="$(bundled_ignored_archive verify "$wt_path" "$archive_receipt" "$archive_path" 2>&1)"; then
+      error_exit "RECOVERY_FAILED" "$recovery_output${archive_path:+ Recovery archive: $archive_path}" 5
+    fi
   fi
 
   info "Removing worktree ${C_CYAN}$wt_path${C_RESET}"
@@ -531,16 +548,16 @@ cmd_rm() {
             error_exit "GIT_ERROR" "could not unregister the removed worktree '$wt_path'" 4
         fi
       else
-        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
+        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output${archive_path:+. Ignored files saved to $archive_path}" 4
       fi
     fi
   else
     remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove "$wt_path" 2>&1)" || {
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
         warn "Directory contains untracked files - use -f to force removal"
-        error_exit "GIT_ERROR" "worktree directory not empty" 4
+        error_exit "GIT_ERROR" "worktree directory not empty${archive_path:+. Ignored files saved to $archive_path}" 4
       else
-        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
+        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output${archive_path:+. Ignored files saved to $archive_path}" 4
       fi
     }
   fi
@@ -574,7 +591,8 @@ cmd_rm() {
     # so we report what was asked for, not a result we cannot verify.
     local _je_branch_deleted; _je_branch_deleted="$(to_json_bool "$branch_deleted")"
     local _je_db_requested; _je_db_requested="$(to_json_bool "$DROP_DB")"
-    format_json "{\"success\": true, \"repo\": \"$_je_repo\", \"branch\": \"$_je_branch\", \"path\": \"$_je_path\", \"branch_deleted\": $_je_branch_deleted, \"db_drop_requested\": $_je_db_requested}"
+    json_escape "$archive_path"; local archive_json="$REPLY"
+    format_json "{\"success\": true, \"repo\": \"$_je_repo\", \"branch\": \"$_je_branch\", \"path\": \"$_je_path\", \"ignored_archive\": \"$archive_json\", \"branch_deleted\": $_je_branch_deleted, \"db_drop_requested\": $_je_db_requested}"
   else
     ok "Worktree removed"
     print -r -- ""

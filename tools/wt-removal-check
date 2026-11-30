@@ -59,9 +59,10 @@ def unborn(directory: str) -> bool:
     return verify.returncode != 0 and bool(head_ref(directory))
 
 
-def uncommitted(directory: str):
+def uncommitted(directory: str, keep_ignored=False):
     # Explicit flags: user config such as status.showUntrackedFiles=no must not hide work.
-    status = git(directory, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
+    ignored = [] if keep_ignored else ["--ignored"]
+    status = git(directory, "status", "--porcelain", "--untracked-files=all", *ignored, "--ignore-submodules=none")
     changes = status.splitlines()
     entries = git(directory, "ls-files", "-v", "-z").split("\0")
     hidden = [entry[2:] for entry in entries if entry and (entry[0] == "S" or entry[0].islower())]
@@ -73,6 +74,11 @@ def uncommitted(directory: str):
             for start in range(0, len(hidden), 32):
                 changes.extend(git(directory, "--literal-pathspecs", "diff", "--no-ext-diff",
                                    "--name-status", "HEAD", "--", *hidden[start:start + 32], env=env).splitlines())
+    ignored_paths = [line[3:] for line in changes if line.startswith("!! ")]
+    if ignored_paths:
+        changes = [line for line in changes if not line.startswith("!! ")]
+        changes.extend([f"{len(ignored_paths)} Git-ignored files. Choose Keep ignored files to archive them.",
+                        *listing(ignored_paths, indent="")])
     return changes
 
 
@@ -124,7 +130,7 @@ def live_lease(directory: str):
     return f"{lease.get('tool', '?')} session {short}, last seen {seen}"
 
 
-def assess(directory):
+def assess(directory, keep_ignored=False):
     checks = []
     def check(name, label, query):
         try:
@@ -159,7 +165,7 @@ def assess(directory):
             return None
         return "Locked" + (f" ({reason})" if reason else "") + "; unlock it first (grove unlock <repo> <branch>, or git worktree unlock)"
     check("worktree_lock", "Worktree lock", worktree_lock)
-    check("uncommitted", "Uncommitted work", lambda: "\n".join(listing(uncommitted(directory), indent="")))
+    check("uncommitted", "Uncommitted work", lambda: "\n".join(listing(uncommitted(directory, keep_ignored), indent="")))
     check("unsaved_commits", "Commit coverage in local remote-tracking refs", lambda: "\n".join(listing(unsaved_commits(directory), indent="")))
     check("lease", "Live agent lease", lambda: live_lease(directory))
     verdict = "unknown" if any(c["state"] == "unknown" for c in checks) else "blocked" if any(c["state"] == "blocked" for c in checks) else "clear"
@@ -167,9 +173,9 @@ def assess(directory):
 
 
 def main() -> int:
-    args = [arg for arg in sys.argv[1:] if arg != "--json"]
+    args = [arg for arg in sys.argv[1:] if arg not in ("--json", "--keep-ignored")]
     directory = os.path.abspath(args[0] if args else os.getcwd())
-    result = assess(directory)
+    result = assess(directory, "--keep-ignored" in sys.argv)
     if "--json" in sys.argv:
         print(json.dumps(result))
     else:

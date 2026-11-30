@@ -73,7 +73,9 @@ removal_gate() {
   fi
 
   local verdict=""
-  verdict="$("$gate" "$wt_path" 2>&1)" && return 0
+  local -a flags=()
+  [[ "$gate" == bundled_removal_check && "${KEEP_IGNORED:-false}" == true ]] && flags+=(--keep-ignored)
+  verdict="$("$gate" "$wt_path" "${flags[@]}" 2>&1)" && return 0
   REPLY="$verdict"
   return 1
 }

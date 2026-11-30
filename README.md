@@ -477,6 +477,7 @@ For full setup, config format, and troubleshooting, see [docs/guides/services.md
 | `--dry-run` | Preview actions without executing (`grove add`, `rm`, `clean`) |
 | `--allow-protected` | Allow removing a protected branch's worktree, nothing else (with `rm`) |
 | `--delete-branch` | Delete branch when removing worktree |
+| `--keep-ignored` | With `removal-check` or `rm`, allow ignored files to be kept in a private compressed archive. Removal verifies the archive before deleting and reports its path in `ignored_archive`. |
 | `--path=<path>` | Remove a detached worktree by its folder (with `rm`) |
 | `--drop-db` | Drop database when removing worktree |
 | `--no-backup` | Skip database backup when removing worktree |

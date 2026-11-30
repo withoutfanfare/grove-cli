@@ -759,3 +759,79 @@ PY
   [ "$status" -eq 0 ]
   python3 -c 'import json,sys; rows={r["name"]:r for r in json.loads(sys.argv[1])["branches"]}; assert rows["feature/tracked"]["upstream_gone"] and not rows["never-pushed"]["upstream_gone"]' "$output"
 }
+
+@test "keeping ignored files archives their contents and symlinks before removing only the worktree" {
+  add_worktree feature/archive archive
+  local wt="$HERD_ROOT/demo-worktrees/archive"
+  git --git-dir="$HERD_ROOT/demo.git" update-ref refs/remotes/origin/main "$(git -C "$wt" rev-parse HEAD)"
+  printf 'local/\n.env\n' >> "$(git -C "$wt" rev-parse --git-path info/exclude)"
+  mkdir "$wt/local"
+  printf 'fixture data\n' > "$wt/local/-database.sqlite"
+  ln -s "$TEST_TEMP_DIR/outside" "$wt/local/link"
+  printf 'fixture setting\n' > "$wt/.env"
+  export GROVE_REMOVAL_CHECK_BIN=''
+  grove_run removal-check demo feature/archive --json
+  [[ "$output" == *'"verdict":"blocked"'* ]]
+  grove_run removal-check demo feature/archive --keep-ignored --json
+  [[ "$output" == *'"verdict":"clear"'* ]]
+  [ ! -e "$HOME/.grove/recovery" ]
+  grove_run rm demo feature/archive --keep-ignored --json
+  [ "$status" -eq 0 ]
+  archive="$(OUTPUT="$output" python3 -c 'import json,os; print(json.loads(os.environ["OUTPUT"])["ignored_archive"])')"
+  [ -f "$archive" ]
+  [ ! -e "$wt" ]
+  git --git-dir="$HERD_ROOT/demo.git" show-ref --verify --quiet refs/heads/feature/archive
+  python3 - "$archive" "$TEST_TEMP_DIR/outside" <<'PY'
+import os,stat,sys,tarfile
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600
+with tarfile.open(sys.argv[1]) as recovery:
+    assert recovery.extractfile("./.env").read() == b"fixture setting\n"
+    assert recovery.extractfile("./local/-database.sqlite").read() == b"fixture data\n"
+    assert recovery.getmember("./local/link").linkname == sys.argv[2]
+PY
+}
+
+@test "recovery refuses ordinary edits, locks, an unavailable archive and changes made by a hook" {
+  add_worktree feature/archive archive
+  local wt="$HERD_ROOT/demo-worktrees/archive"
+  git --git-dir="$HERD_ROOT/demo.git" update-ref refs/remotes/origin/main "$(git -C "$wt" rev-parse HEAD)"
+  printf '.env\n' >> "$(git -C "$wt" rev-parse --git-path info/exclude)"
+  printf 'before' > "$wt/.env"
+  export GROVE_REMOVAL_CHECK_BIN=''
+  touch "$wt/new-work"
+  grove_run rm demo feature/archive --keep-ignored --json
+  [[ "$output" == *REMOVAL_BLOCKED* ]]
+  rm "$wt/new-work"
+  git --git-dir="$HERD_ROOT/demo.git" worktree lock "$wt"
+  grove_run rm demo feature/archive --keep-ignored --json
+  [[ "$output" == *WORKTREE_LOCKED* ]]
+  git --git-dir="$HERD_ROOT/demo.git" worktree unlock "$wt"
+  mkdir -p "$HOME/.grove"
+  touch "$HOME/.grove/recovery"
+  grove_run rm demo feature/archive --keep-ignored --json
+  [[ "$output" == *RECOVERY_FAILED* ]]
+  [ "$(cat "$wt/.env")" = before ]
+  rm "$HOME/.grove/recovery"
+  printf '#!/bin/sh\nprintf after > "$GROVE_PATH/.env"\n' > "$GROVE_HOOKS_DIR/pre-rm"
+  chmod +x "$GROVE_HOOKS_DIR/pre-rm"
+  grove_run rm demo feature/archive --keep-ignored --json
+  [[ "$output" == *RECOVERY_FAILED*"changed"* ]]
+  [ "$(cat "$wt/.env")" = after ]
+}
+
+@test "keeping ignored files still honours the configured checker and live sessions" {
+  add_worktree feature/archive archive
+  local wt="$HERD_ROOT/demo-worktrees/archive"
+  git --git-dir="$HERD_ROOT/demo.git" update-ref refs/remotes/origin/main "$(git -C "$wt" rev-parse HEAD)"
+  printf '#!/bin/sh\necho "retention policy"\nexit 1\n' > "$GROVE_REMOVAL_CHECK_BIN"
+  grove_run removal-check demo feature/archive --keep-ignored --json
+  [[ "$output" == *'"verdict":"blocked"'*retention* ]]
+  grove_run rm demo feature/archive --keep-ignored --json
+  [[ "$output" == *REMOVAL_BLOCKED*retention* ]]
+  export GROVE_REMOVAL_CHECK_BIN=''
+  printf '{"tool":"fixture","session":"active","renewed_at":"2025-01-01T00:00:00+00:00","expires_at":"2099-01-01T00:00:00+00:00"}\n' > "$(git -C "$wt" rev-parse --git-path worktree-lease.json)"
+  grove_run rm demo feature/archive --keep-ignored --json
+  [[ "$output" == *REMOVAL_BLOCKED*"Live agent lease"* ]]
+  [ -d "$wt" ]
+  [ ! -e "$HOME/.grove/recovery" ]
+}

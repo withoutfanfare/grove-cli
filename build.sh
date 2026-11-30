@@ -85,7 +85,7 @@ COMMAND_MODULES=(
 # Validate every required input before creating the replacement artefact. A
 # partial binary is worse than no build, especially when install/upgrade trusts
 # this status.
-SOURCE_FILES=("$SCRIPT_DIR/build.sh" "$SCRIPT_DIR/tools/wt-removal-check" "$SCRIPT_DIR/tools/prune-plan.py")
+SOURCE_FILES=("$SCRIPT_DIR/build.sh" "$SCRIPT_DIR/tools/wt-removal-check" "$SCRIPT_DIR/tools/prune-plan.py" "$SCRIPT_DIR/tools/ignored-archive.py")
 for helper in "${SOURCE_FILES[@]}"; do
   [[ -f "$helper" ]] || { echo "Error: Missing build input: $helper" >&2; exit 1; }
 done
@@ -139,9 +139,10 @@ for module in "${COMMAND_MODULES[@]}"; do
 done
 
 # Embed maintained helpers so the single-file installation is self-contained.
-for helper in wt-removal-check prune-plan.py; do
+for helper in wt-removal-check prune-plan.py ignored-archive.py; do
   local_function=bundled_removal_check
   [[ "$helper" == prune-plan.py ]] && local_function=bundled_prune_plan
+  [[ "$helper" == ignored-archive.py ]] && local_function=bundled_ignored_archive
   print -r -- "$local_function() { python3 -I - \"\$@\" <<'GROVE_PYTHON_HELPER'" >> "$BUILD_OUTPUT"
   cat "$SCRIPT_DIR/tools/$helper" >> "$BUILD_OUTPUT"
   print -r -- $'\nGROVE_PYTHON_HELPER\n}' >> "$BUILD_OUTPUT"

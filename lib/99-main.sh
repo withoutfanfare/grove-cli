@@ -98,6 +98,7 @@ usage() {
   print -r -- "  ${C_YELLOW}--allow-protected${C_RESET}    Allow removing a protected branch's worktree, nothing else (with rm)"
   print -r -- "  ${C_YELLOW}--delete-branch${C_RESET}      Delete branch when removing worktree"
   print -r -- "  ${C_YELLOW}--path=<path>${C_RESET}        Remove a detached worktree by its folder (with rm)"
+  print -r -- "  ${C_YELLOW}--keep-ignored${C_RESET}       Archive ignored files before removing a worktree"
   print -r -- "  ${C_YELLOW}--drop-db${C_RESET}            Drop database when removing worktree"
   print -r -- "  ${C_YELLOW}--no-backup${C_RESET}          Skip database backup when removing worktree"
   print -r -- "  ${C_YELLOW}--no-cache${C_RESET}           Bypass fetch cache (always fetch fresh)"
@@ -243,6 +244,7 @@ parse_flags() {
       -i|--interactive) INTERACTIVE=true ;;
       --json) JSON_OUTPUT=true ;;
       --delete-branch) DELETE_BRANCH=true ;;
+      --keep-ignored) KEEP_IGNORED=true ;;
       --drop-db) DROP_DB=true ;;
       --path=*) RM_PATH="${1#--path=}" ;;
       --no-backup) NO_BACKUP=true ;;
@@ -366,6 +368,11 @@ main() {
       add|rm|clean|help|"") ;;
       *) die "--dry-run is not supported by 'grove $cmd' (only add, rm and clean)" ;;
     esac
+  fi
+
+  if [[ "$KEEP_IGNORED" == true ]]; then
+    [[ "$cmd" == rm || "$cmd" == removal-check ]] || die "--keep-ignored applies only to rm and removal-check"
+    [[ "$FORCE" != true ]] || die "--keep-ignored cannot be combined with force"
   fi
 
   # Handle interactive mode for add command
