@@ -3,40 +3,36 @@
 
 # _update_env_app_url — Rewrite ONLY the APP_URL= line in a .env file, preserving every
 # other line. Uses a line-anchored loop (NOT a whole-file glob, which would greedily match
-# across newlines and delete everything after APP_URL=). Writes via a temp file, then copies
-# the new contents back into the ORIGINAL file in place — so the .env's original permissions,
-# ownership and any symlink target are preserved (a plain `mv` would replace the file and drop
-# all of that).
-# Args: $1 = path to .env file, $2 = new URL. Returns 0 if APP_URL was found and updated.
+# across newlines and delete everything after APP_URL=). Replace the resolved target
+# atomically, keeping its metadata and leaving a symlinked .env in place.
+# Args: $1 = path to .env file, $2 = new URL. Returns 0 if updated, 1 if absent,
+# or 2 on an I/O failure (callers must not report a successful move).
 _update_env_app_url() {
   local env_file="$1" new_url="$2"
   [[ -f "$env_file" ]] || return 1
 
-  local line found=false
-  local tmp="${env_file}.grove.tmp"
-  : > "$tmp" || return 1
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == APP_URL=* ]]; then
-      print -r -- "APP_URL=$new_url" >> "$tmp"
-      found=true
-    else
-      print -r -- "$line" >> "$tmp"
-    fi
-  done < "$env_file"
-
-  if [[ "$found" == true ]]; then
-    # Copy contents back into the original file (preserves mode, owner, symlink),
-    # rather than mv'ing the temp over it (which would inherit the temp's perms
-    # and break a symlinked .env).
-    if cat "$tmp" > "$env_file"; then
-      rm -f "$tmp"
-      return 0
-    fi
+  local env_target="${env_file:A}" line found=false tmp_dir
+  # A private directory prevents temporary credentials being exposed even when
+  # cp -p restores a less restrictive original mode before replacement.
+  tmp_dir="$(mktemp -d "${env_target}.grove.XXXXXX")" || return 2
+  local tmp="$tmp_dir/.env"
+  {
+    cp -p "$env_target" "$tmp" || return 2
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == APP_URL=* ]]; then
+        print -r -- "APP_URL=$new_url" || return 2
+        found=true
+      else
+        print -r -- "$line" || return 2
+      fi
+    done < "$env_target" >| "$tmp" || return 2
+    [[ "$found" == true ]] || return 1
+    mv -f "$tmp" "$env_target" || return 2
+  } always {
     rm -f "$tmp"
-    return 1
-  fi
-  rm -f "$tmp"
-  return 1
+    rmdir "$tmp_dir"
+  }
+  return 0
 }
 
 # ── Transaction undo helpers ──────────────────────────────────────────────
@@ -49,21 +45,16 @@ _update_env_app_url() {
 _undo_worktree_add() {
   local git_dir="$1" wt_path="$2"
   [[ -n "$wt_path" ]] || return 0
-  if [[ -d "$wt_path" ]]; then
-    git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>/dev/null || /bin/rm -rf "$wt_path" 2>/dev/null
-  fi
-  git --git-dir="$git_dir" worktree prune 2>/dev/null || true
+  git --git-dir="$git_dir" worktree remove --force "$wt_path"
 }
 
 # _undo_herd_site — Retire a Herd site that was secured mid-operation.
 # Args: $1 = site name (e.g. the worktree directory basename).
 _undo_herd_site() {
-  local site_name="$1"
-  [[ -n "$site_name" ]] || return 0
-  if command -v herd >/dev/null 2>&1; then
-    herd unsecure "$site_name" >/dev/null 2>&1 || true
+  local site_name="$1" wt_path="$2"
+  if command -v herd >/dev/null 2>&1 && grove_herd_site owned "$site_name" "$wt_path" 2>/dev/null; then
+    unsecure_site "$site_name" "$wt_path" || true
   fi
-  cleanup_herd_site "$site_name" 2>/dev/null || true
 }
 
 # _undo_clone — Remove a bare repo directory created by cmd_clone.
@@ -130,24 +121,14 @@ cmd_add() {
     derive_name="$REPLY"
   fi
 
-  local wt_path; wt_path="$(worktree_path_for "$repo" "$derive_name")"
-  local app_url; app_url="$(url_for "$repo" "$derive_name")"
-  local db_name; db_name="$(db_name_for "$repo" "$derive_name")"
+  local wt_path app_url db_name
+  wt_path="$(worktree_path_for "$repo" "$branch" "$derive_name")" ||
+    error_exit "INVALID_INPUT" "cannot generate a unique worktree site name" 2
+  app_url="$(worktree_site_url "$wt_path")"
+  db_name="$(db_name_for "$repo" "$branch" "" "$derive_name")" ||
+    error_exit "INVALID_INPUT" "cannot generate a unique worktree database name" 2
 
-  if [[ -n "$GROVE_DIR" ]]; then
-    dim "Using custom worktree dir: ${wt_path:t} (branch: $branch)"
-  else
-    # Check if site name was shortened for SSL compatibility
-    slugify_branch "$branch"
-    local full_slug="$REPLY"
-    local full_site_name="${repo}--${full_slug}"
-    local actual_site_name="${wt_path:t}"
-    if [[ "$full_site_name" != "$actual_site_name" ]]; then
-      dim "Site name shortened for SSL compatibility"
-      dim "  Full: $full_site_name (${#full_site_name} chars)"
-      dim "  Used: $actual_site_name (${#actual_site_name} chars)"
-    fi
-  fi
+  [[ -z "$GROVE_DIR" ]] || dim "Using custom worktree dir: ${wt_path:t} (branch: $branch)"
 
   # Dry-run mode - show what would happen without executing
   if [[ "$DRY_RUN" == true ]]; then
@@ -198,6 +179,18 @@ cmd_add() {
     return 0
   fi
 
+  [[ ! -L "${wt_path:h}" ]] || error_exit "WORKTREE_EXISTS" "worktree container is a symlink" 4
+  if command -v herd >/dev/null 2>&1 && [[ "${GROVE_SKIP_HERD:-}" != true ]]; then
+    local site
+    for site in "${wt_path:t}" "${GROVE_URL_SUBDOMAIN:+${GROVE_URL_SUBDOMAIN}.${wt_path:t}}"; do
+      [[ -z "$site" ]] || grove_herd_site available "$site" "$wt_path" ||
+        error_exit "SITE_IN_USE" "cannot claim Herd site '$site'" 4
+    done
+  fi
+
+  check_new_database_available "$repo" "$db_name" ||
+    error_exit "DATABASE_IN_USE" "database '$db_name' already exists or availability could not be verified" 4
+
   # Ensure we can fetch all branches (fix corrupted refspecs)
   ensure_fetch_refspec "$git_dir"
 
@@ -209,7 +202,7 @@ cmd_add() {
   if [[ "$base" == origin/* ]]; then
     local remote_branch="${base#origin/}"
     dim "  Fetching latest: $remote_branch"
-    git --git-dir="$git_dir" fetch origin "$remote_branch:refs/remotes/origin/$remote_branch" --force 2>/dev/null || true
+    git --git-dir="$git_dir" fetch origin "${remote_branch}:refs/remotes/origin/$remote_branch" --force 2>/dev/null || true
   fi
 
   # Check if branch exists on remote (using ls-remote for accuracy)
@@ -226,8 +219,8 @@ cmd_add() {
     if [[ "$branch_local" == false ]]; then
       info "Found branch on remote: ${C_MAGENTA}$branch${C_RESET}"
       dim "  Fetching to local..."
-      git --git-dir="$git_dir" fetch origin "$branch:$branch" 2>/dev/null || \
-        git --git-dir="$git_dir" fetch origin "$branch:refs/remotes/origin/$branch" 2>/dev/null || true
+      git --git-dir="$git_dir" fetch origin "${branch}:$branch" 2>/dev/null || \
+        git --git-dir="$git_dir" fetch origin "${branch}:refs/remotes/origin/$branch" 2>/dev/null || true
       # Recheck local
       if git --git-dir="$git_dir" show-ref --quiet "refs/heads/$branch"; then
         branch_local=true
@@ -235,7 +228,7 @@ cmd_add() {
     fi
   fi
 
-  [[ ! -d "$wt_path" ]] || error_exit "WORKTREE_EXISTS" "worktree already exists at '$wt_path'" 4
+  [[ ! -e "$wt_path" && ! -L "$wt_path" ]] || error_exit "WORKTREE_EXISTS" "worktree already exists at '$wt_path'" 4
 
   # If branch doesn't exist anywhere, warn the user before creating
   if [[ "$branch_local" == false && "$branch_on_remote" == false ]]; then
@@ -282,19 +275,29 @@ cmd_add() {
   local created_from_base=false
   if [[ "$branch_local" == true ]]; then
     info "Creating worktree from existing branch: ${C_MAGENTA}$branch${C_RESET}"
-    git --git-dir="$git_dir" worktree add "$wt_path" "$branch" >&2
+    git --git-dir="$git_dir" worktree add "$wt_path" "$branch" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   elif [[ "$branch_on_remote" == true ]]; then
     # Branch exists on remote but fetch to local failed - try worktree add with remote tracking
     info "Creating worktree tracking remote branch: ${C_MAGENTA}origin/$branch${C_RESET}"
-    git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2
+    git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   else
     created_from_base=true
-    info "Creating NEW branch ${C_MAGENTA}$branch${C_RESET} from ${C_DIM}$base${C_RESET}"
-    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$base" >&2
+    # The fetch moves origin/<base> but never a local <base>, so a local base that is only behind starts from origin's.
+    local start_point="$base"
+    if [[ "$base" != origin/* ]] \
+      && git --git-dir="$git_dir" show-ref --quiet "refs/heads/$base" \
+      && git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$base" \
+      && git --git-dir="$git_dir" merge-base --is-ancestor "refs/heads/$base" "refs/remotes/origin/$base"; then
+      start_point="origin/$base"
+    fi
+    info "Creating NEW branch ${C_MAGENTA}$branch${C_RESET} from ${C_DIM}$start_point${C_RESET}"
+    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$start_point" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   fi
   # Worktree now exists on disk — register its removal (and any Herd site set up
   # by post-add hooks) so a later failure tears down the partial state.
-  transaction_register _undo_herd_site "${wt_path:t}"
   transaction_register _undo_worktree_add "$git_dir" "$wt_path"
 
   # Ensure config.worktree exists when bare repo uses extensions.worktreeConfig
@@ -307,14 +310,14 @@ cmd_add() {
   if [[ "$branch_on_remote" == true ]]; then
     # Branch already exists on remote, just set up tracking
     dim "  Branch already exists on remote - setting up tracking"
-    /usr/bin/git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null 2>&1 || true
+    git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null 2>&1 || true
   elif [[ "${GROVE_SKIP_PUSH:-}" == "true" ]]; then
     # The template asked for a local-only branch - leave pushing to the caller
     dim "  Skipping push (GROVE_SKIP_PUSH=true): git push -u origin $branch"
   else
     # New branch - push to remote
     info "Pushing new branch to remote..."
-    if GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git -C "$wt_path" push -u origin "$branch:$branch" 2>/dev/null; then
+    if git -C "$wt_path" push -u origin "${branch}:$branch" 2>/dev/null; then
       ok "Remote branch created and tracking set"
     else
       dim "  Push failed (may need to push manually later): git push -u origin $branch"
@@ -333,7 +336,12 @@ cmd_add() {
   transaction_commit
 
   # Run post-add hooks
-  run_hooks "post-add" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
+  if ! run_hooks "post-add" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"; then
+    # A failed creator cannot establish ownership. Do not allow a later database drop.
+    local db_file; db_file="$(worktree_database_file "$wt_path")" || return 1
+    rm -f "$db_file" || error_exit "IO_ERROR" "could not clear the unverified database identity" 5
+    error_exit "HOOK_FAILED" "worktree created, but database creation failed; subsequent setup hooks were skipped" 5
+  fi
 
   # Restart Herd services to pick up new site
   restart_herd_service
@@ -385,13 +393,20 @@ cmd_rm() {
     wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
       error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
   fi
+  if [[ -d "$wt_path/.git" && "${git_dir:A}" == "${wt_path:A}/.git" ]]; then
+    error_exit "WORKTREE_IN_USE" "cannot remove the repository's primary checkout" 6
+  fi
+  # A lock is the owner saying "never remove this". No flag lifts it: unlock first.
+  if worktree_lock_reason "$git_dir" "$wt_path"; then
+    error_exit "WORKTREE_LOCKED" "worktree is locked${REPLY:+ ($REPLY)}; run 'grove unlock $repo ${branch:-<branch>}' first if you really mean to remove it" 6
+  fi
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
-  # A forced removal must not depend on the database. When it cannot be
-  # identified, remove the worktree but never back up or drop a guessed name.
+  # Only a requested drop depends on the database. When it cannot be identified,
+  # remove the worktree but never back up or drop a guessed name.
   local db_name
   if ! db_name="$(db_name_for "$repo" "$branch" "$wt_path")"; then
-    [[ "$FORCE" == true ]] ||
-      error_exit "DATABASE_UNKNOWN" "cannot determine database for '$branch'; record its database in grove-database or DB_DATABASE in .env, or use -f to remove without touching any database" 5
+    [[ "$FORCE" == true || "$DROP_DB" != true ]] ||
+      error_exit "DATABASE_UNKNOWN" "cannot determine database for '$branch', so it cannot be dropped; record its database in grove-database or DB_DATABASE in .env, or remove the worktree without dropping a database" 5
     warn "Cannot determine database for '$branch' - removing without backing up or dropping any database"
     db_name=""
     DROP_DB=false
@@ -402,9 +417,60 @@ cmd_rm() {
   ensure_bare_repo "$git_dir"
   [[ -d "$wt_path" ]] || error_exit "WORKTREE_NOT_FOUND" "worktree not found at '$wt_path'" 3
 
+  local current_link=""
+  if current_link="$(worktree_current_link_for "$wt_path")"; then
+    [[ "$FORCE" == true ]] || error_exit "WORKTREE_IN_USE" "worktree is selected by '$current_link'; switch the live site first or use -f" 6
+    warn "Removing the worktree will break the live-site link '$current_link'"
+  fi
+  if [[ "$DROP_DB" == true ]] && ! worktree_database_is_private "$repo" "$wt_path" "$db_name"; then
+    error_exit "DATABASE_UNSAFE" "$REPLY; no database will be dropped" 5
+  fi
+
   # Branch protection check
-  if [[ -n "$branch" ]] && is_protected_branch "$branch" && [[ "$FORCE" == false ]]; then
-    error_exit "PROTECTED_BRANCH" "branch '$branch' is protected, use -f to force removal" 4
+  # --allow-protected lifts only this check; every other safeguard still applies.
+  if [[ -n "$branch" ]] && is_protected_branch "$branch" && [[ "$FORCE" == false && "$ALLOW_PROTECTED" != true ]]; then
+    error_exit "PROTECTED_BRANCH" "branch '$branch' is protected, use --allow-protected or -f to remove it" 4
+  fi
+
+  # Dry-run mode - say what would happen, then stop before any hook, git or
+  # Herd action. The gate and the hook listing only read.
+  if [[ "${DRY_RUN:-false}" == true ]]; then
+    print -r -- ""
+    print -r -- "${C_BOLD}Dry Run Preview${C_RESET}"
+    print -r -- ""
+    print -r -- "  Repository:  ${C_CYAN}$repo${C_RESET}"
+    print -r -- "  Branch:      ${C_MAGENTA}${branch:-(detached)}${C_RESET}"
+    print -r -- "  Path:        $wt_path"
+    print -r -- "  Herd site:   ${C_CYAN}$site_name${C_RESET} ($app_url)"
+    if [[ "$DROP_DB" == true ]]; then
+      print -r -- "  Database:    ${C_CYAN}${db_name}${C_RESET} - dropped by the post-rm hooks (--drop-db)"
+    else
+      print -r -- "  Database:    ${C_CYAN}${db_name:-unknown}${C_RESET} - kept"
+    fi
+    print -r -- ""
+    print -r -- "${C_BOLD}Actions:${C_RESET}"
+    if removal_gate "$wt_path"; then
+      print -r -- "  1. Removal check: nothing unsaved would be lost"
+    else
+      print -r -- "  1. Removal check: ${C_YELLOW}blocked${C_RESET}"
+      print -r -- "${C_YELLOW}$REPLY${C_RESET}"
+    fi
+    [[ "${KEEP_IGNORED:-false}" != true ]] || print -r -- "     Archive ignored files in ~/.grove/recovery/ignored before removal"
+    print -r -- "  2. Run pre-rm hooks:"
+    run_hooks "pre-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" ||
+      print -r -- "     ${C_YELLOW}a pre-rm hook would stop the removal${C_RESET}"
+    print -r -- "  3. Remove the worktree folder and its git entry"
+    if [[ "$DELETE_BRANCH" == true && -n "$branch" ]]; then
+      print -r -- "  4. Delete branch: $branch"
+    else
+      print -r -- "  4. Keep the branch"
+    fi
+    print -r -- "  5. Run post-rm hooks:"
+    run_hooks "post-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" || true
+    print -r -- "  6. Restart Herd"
+    print -r -- ""
+    print -r -- "${C_DIM}Run without --dry-run to remove${C_RESET}"
+    return 0
   fi
 
   # The removal gate. Deliberately BEFORE the pre-rm hooks and before git
@@ -413,6 +479,7 @@ cmd_rm() {
   # would go — uncommitted changes, commits no remote has, a live agent session
   # — and the only way past it is to read that and confirm in person. --json
   # has no bypass: a script cannot accept a loss on anyone's behalf.
+  local accepted_removal_verdict=""
   if ! removal_gate "$wt_path"; then
     if [[ "$JSON_OUTPUT" == true ]]; then
       error_exit "REMOVAL_BLOCKED" "$REPLY" 6
@@ -426,11 +493,36 @@ cmd_rm() {
     local response
     read -r response
     [[ "$response" =~ ^[Yy]$ ]] || error_exit "INVALID_INPUT" "aborted by user" 2
+    accepted_removal_verdict="$REPLY"
+  fi
+
+  local archive_path='' archive_receipt='' recovery_output
+  if [[ "${KEEP_IGNORED:-false}" == true ]]; then
+    if ! recovery_output="$(bundled_ignored_archive save "$wt_path" 2>&1)"; then
+      error_exit "RECOVERY_FAILED" "$recovery_output" 5
+    fi
+    archive_receipt="${recovery_output%%$'\n'*}"
+    [[ "$recovery_output" != "$archive_receipt" ]] && archive_path="${recovery_output#*$'\n'}"
+    [[ -z "$archive_path" ]] || info "Ignored files archived to $archive_path"
   fi
 
   # Run pre-rm hooks
   if ! run_hooks "pre-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"; then
-    error_exit "HOOK_FAILED" "pre-rm hook failed, aborting" 5
+    error_exit "HOOK_FAILED" "pre-rm hook failed, aborting${archive_path:+. Ignored files saved to $archive_path}" 5
+  fi
+
+  # Hooks may create work or allow a new agent session to start. A previous
+  # verdict (including an interactive override) cannot approve a new loss.
+  if ! removal_gate "$wt_path"; then
+    # A live lease's "last seen HH:MM" ticks on by itself; that is not a new loss.
+    [[ -n "$accepted_removal_verdict" && "${REPLY//last seen [0-9][0-9]:[0-9][0-9]/}" == "${accepted_removal_verdict//last seen [0-9][0-9]:[0-9][0-9]/}" ]] ||
+      error_exit "REMOVAL_BLOCKED" "$REPLY${archive_path:+. Ignored files saved to $archive_path}" 6
+  fi
+
+  if [[ "${KEEP_IGNORED:-false}" == true ]]; then
+    if ! recovery_output="$(bundled_ignored_archive verify "$wt_path" "$archive_receipt" "$archive_path" 2>&1)"; then
+      error_exit "RECOVERY_FAILED" "$recovery_output${archive_path:+ Recovery archive: $archive_path}" 5
+    fi
   fi
 
   info "Removing worktree ${C_CYAN}$wt_path${C_RESET}"
@@ -439,15 +531,7 @@ cmd_rm() {
     # Capture status with '|| remove_status=$?' so a failing command substitution
     # does not abort the script under 'set -e' (a plain assignment would).
     remove_status=0
-    remove_output="$(git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
-    # A worktree locked by another tool (e.g. Supacode) refuses a single --force.
-    # With -f the user has asked to remove it regardless, so unlock and retry.
-    if (( remove_status != 0 )) && [[ "$remove_output" == *"locked working tree"* ]]; then
-      warn "Worktree is locked - unlocking and retrying..."
-      git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null || true
-      remove_status=0
-      remove_output="$(git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
-    fi
+    remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
     if (( remove_status != 0 )); then
       # Handle "Directory not empty" caused by untracked files left in the worktree directory
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
@@ -458,19 +542,22 @@ cmd_rm() {
         if [[ -d "$wt_path" ]]; then
           error_exit "IO_ERROR" "cleanup failed, worktree directory still exists at '$wt_path'" 5
         fi
-        # Prune git worktree metadata now that the directory has been removed
-        git --git-dir="$git_dir" worktree prune 2>/dev/null || warn "Failed to prune git worktree metadata"
+        # Finish unregistering only this target if Git retained its entry.
+        if git --git-dir="$git_dir" worktree list --porcelain | grep -Fx "worktree $wt_path" >/dev/null; then
+          git --git-dir="$git_dir" worktree remove --force "$wt_path" ||
+            error_exit "GIT_ERROR" "could not unregister the removed worktree '$wt_path'" 4
+        fi
       else
-        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
+        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output${archive_path:+. Ignored files saved to $archive_path}" 4
       fi
     fi
   else
-    remove_output="$(git --git-dir="$git_dir" worktree remove "$wt_path" 2>&1)" || {
+    remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove "$wt_path" 2>&1)" || {
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
         warn "Directory contains untracked files - use -f to force removal"
-        error_exit "GIT_ERROR" "worktree directory not empty" 4
+        error_exit "GIT_ERROR" "worktree directory not empty${archive_path:+. Ignored files saved to $archive_path}" 4
       else
-        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
+        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output${archive_path:+. Ignored files saved to $archive_path}" 4
       fi
     }
   fi
@@ -489,9 +576,6 @@ cmd_rm() {
     fi
   fi
 
-  info "Pruning stale worktrees..."
-  git --git-dir="$git_dir" worktree prune
-
   # Run post-rm hooks
   run_hooks "post-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
 
@@ -507,7 +591,8 @@ cmd_rm() {
     # so we report what was asked for, not a result we cannot verify.
     local _je_branch_deleted; _je_branch_deleted="$(to_json_bool "$branch_deleted")"
     local _je_db_requested; _je_db_requested="$(to_json_bool "$DROP_DB")"
-    format_json "{\"success\": true, \"repo\": \"$_je_repo\", \"branch\": \"$_je_branch\", \"path\": \"$_je_path\", \"branch_deleted\": $_je_branch_deleted, \"db_drop_requested\": $_je_db_requested}"
+    json_escape "$archive_path"; local archive_json="$REPLY"
+    format_json "{\"success\": true, \"repo\": \"$_je_repo\", \"branch\": \"$_je_branch\", \"path\": \"$_je_path\", \"ignored_archive\": \"$archive_json\", \"branch_deleted\": $_je_branch_deleted, \"db_drop_requested\": $_je_db_requested}"
   else
     ok "Worktree removed"
     print -r -- ""
@@ -549,10 +634,18 @@ cmd_move() {
   load_repo_config "$git_dir"
   local wt_path; wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
     error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+  if [[ -d "$wt_path/.git" && "${git_dir:A}" == "${wt_path:A}/.git" ]]; then
+    error_exit "WORKTREE_IN_USE" "cannot move the repository's primary checkout" 6
+  fi
   local wt_parent="${wt_path:h}"
   local old_site_name="${wt_path:t}"
   local new_wt_path="$wt_parent/$new_name"
   local new_site_name="$new_name"
+
+  if command -v herd >/dev/null 2>&1; then
+    grove_herd_site available "$new_site_name" "$new_wt_path" ||
+      error_exit "SITE_IN_USE" "cannot claim Herd site '$new_site_name'" 4
+  fi
 
   # Get old URL and database name for hooks
   local old_url; old_url="$(worktree_url "$repo" "$branch" "$wt_path")"
@@ -561,7 +654,13 @@ cmd_move() {
 
   ensure_bare_repo "$git_dir"
   [[ -d "$wt_path" ]] || error_exit "WORKTREE_NOT_FOUND" "worktree not found at '$wt_path'" 3
-  [[ ! -d "$new_wt_path" ]] || error_exit "WORKTREE_EXISTS" "destination already exists: '$new_wt_path'" 4
+  [[ ! -e "$new_wt_path" && ! -L "$new_wt_path" ]] || error_exit "WORKTREE_EXISTS" "destination already exists: '$new_wt_path'" 4
+
+  local current_link=""
+  if current_link="$(worktree_current_link_for "$wt_path")"; then
+    [[ "$FORCE" == true ]] || error_exit "WORKTREE_IN_USE" "worktree is selected by '$current_link'; switch the live site first or use -f" 6
+    warn "Moving the worktree will break the live-site link '$current_link'"
+  fi
 
   # Check if old site is secured
   local was_secured=false
@@ -610,36 +709,38 @@ cmd_move() {
   [[ -d "$new_wt_path" ]] || error_exit "IO_ERROR" "worktree move did not produce '$new_wt_path'" 5
   transaction_register _undo_worktree_move "$git_dir" "$new_wt_path" "$wt_path"
 
-  # Move succeeded — now retire the old Herd site (unsecure + clean nginx/certificates)
-  if [[ "$was_secured" == true ]]; then
-    info "Unsecuring old site ${C_CYAN}${old_site_name}.test${C_RESET}"
-    herd unsecure "$old_site_name" >/dev/null 2>&1 || true
-  fi
-  if command -v herd >/dev/null 2>&1; then
-    cleanup_herd_site "$old_site_name"
-  fi
-
-  # Re-secure new site if old was secured
-  if [[ "$was_secured" == true ]]; then
-    info "Securing new site ${C_CYAN}${new_site_name}.test${C_RESET}"
-    if ! herd secure "$new_site_name" >/dev/null 2>&1; then
-      warn "Could not secure new site - you may need to run: herd secure $new_site_name"
-    else
-      ok "Site secured"
-      # Registered after the move undo so rollback unsecures the new site first.
-      transaction_register _undo_herd_site "$new_site_name"
-    fi
-  fi
-
   # Calculate new URL (based on new directory name, not repo--branch pattern)
   local new_url="https://${new_site_name}.test"
   if [[ -n "$GROVE_URL_SUBDOMAIN" ]]; then
     new_url="https://${GROVE_URL_SUBDOMAIN}.${new_site_name}.test"
   fi
 
+  # The undo restores what .env held, which need not be the resolved $old_url
+  # (quoted values, a configured subdomain, a rejected URL).
+  local env_app_url=""
+  env_app_url="$(grep -m1 '^APP_URL=' "$new_wt_path/.env" 2>/dev/null)" || true
+
   # Update APP_URL in .env if it exists (line-anchored — preserves all other keys)
   if _update_env_app_url "$new_wt_path/.env" "$new_url"; then
     dim "  Updated APP_URL in .env"
+    # Runs before the move undo, so the file is still at the new path.
+    transaction_register _update_env_app_url "$new_wt_path/.env" "${env_app_url#APP_URL=}"
+  elif (( $? != 1 )); then
+    error_exit "IO_ERROR" "could not update APP_URL in '$new_wt_path/.env'" 5
+  fi
+
+  if command -v herd >/dev/null 2>&1 && grove_herd_site owned "$old_site_name" "$wt_path" 2>/dev/null; then
+    if [[ "$was_secured" == true ]]; then
+      grove_herd_site claim "$new_site_name" "$new_wt_path" ||
+        error_exit "SITE_IN_USE" "cannot claim Herd site '$new_site_name'" 4
+      transaction_register _undo_herd_site "$new_site_name" "$new_wt_path"
+      herd secure "$new_site_name" >/dev/null 2>&1 ||
+        error_exit "IO_ERROR" "could not secure '$new_site_name'" 5
+      unsecure_site "$old_site_name" "$wt_path" ||
+        error_exit "IO_ERROR" "could not retire '$old_site_name'" 5
+    else
+      cleanup_herd_site "$old_site_name" "$wt_path"
+    fi
   fi
 
   # Everything reversible has succeeded — commit so the registered undo steps do
@@ -655,6 +756,112 @@ cmd_move() {
   print -r -- "  ${C_DIM}Path:${C_RESET} ${C_CYAN}$new_wt_path${C_RESET}"
   print -r -- "  ${C_DIM}URL:${C_RESET}  ${C_CYAN}$new_url${C_RESET}"
   print -r -- ""
+}
+
+# cmd_lock / cmd_unlock — Mark a worktree so nothing removes it by mistake
+#
+# Uses Git's own worktree lock, so `grove rm` (any flags), Git's prune and other
+# worktree tools all refuse it until it is unlocked.
+cmd_lock() { _set_worktree_lock lock "$@"; }
+# `grove unlock <repo>` (no branch) still clears stale index.lock files: cmd_unlock.
+cmd_unlock_worktree() { _set_worktree_lock unlock "$@"; }
+
+_set_worktree_lock() {
+  local action="$1" repo="${2:-}" branch="${3:-}" reason="${4:-}"
+  [[ -n "$repo" && -n "$branch" ]] ||
+    error_exit "INVALID_INPUT" "Usage: grove lock <repo> <branch> [reason] | grove unlock <repo> <branch>" 2
+  validate_name "$repo" "repository"
+  validate_name "$branch" "branch"
+  local git_dir wt_path locked=false
+  git_dir="$(git_dir_for "$repo")"
+  wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
+    error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+
+  if worktree_lock_reason "$git_dir" "$wt_path"; then
+    locked=true
+  fi
+  if [[ "$action" == lock && "$locked" == false ]]; then
+    [[ -n "$reason" ]] || reason="Locked with grove on $(date +%Y-%m-%d)"
+    git --git-dir="$git_dir" worktree lock --reason "$reason" "$wt_path" 2>/dev/null ||
+      error_exit "GIT_ERROR" "could not lock '$wt_path' (the primary checkout cannot be locked)" 4
+    REPLY="$reason"
+  elif [[ "$action" == unlock && "$locked" == true ]]; then
+    git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null ||
+      error_exit "GIT_ERROR" "could not unlock '$wt_path'" 4
+    REPLY=""
+  fi
+  # Locking a locked worktree (or unlocking an unlocked one) changes nothing and succeeds.
+  [[ "$action" == lock ]] && locked=true || locked=false
+
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    local je_repo je_branch je_path je_reason
+    json_escape "$REPLY"; je_reason="$REPLY"
+    json_escape "$repo"; je_repo="$REPLY"
+    json_escape "$branch"; je_branch="$REPLY"
+    json_escape "$wt_path"; je_path="$REPLY"
+    format_json "{\"success\": true, \"repo\": \"$je_repo\", \"branch\": \"$je_branch\", \"path\": \"$je_path\", \"locked\": $locked, \"lock_reason\": \"$je_reason\"}"
+  elif [[ "$locked" == true ]]; then
+    ok "Locked ${C_CYAN}$wt_path${C_RESET}${REPLY:+ ($REPLY)}"
+  else
+    ok "Unlocked ${C_CYAN}$wt_path${C_RESET}"
+  fi
+}
+
+# Registration indexes Git's existing common directory without changing its config or files.
+cmd_register() {
+  [[ $# -eq 1 && -d "$1" ]] || error_exit "INVALID_INPUT" "Usage: grove register <repository folder>" 2
+  local folder="${1:A}" common top repo registry
+  common="$(git -C "$folder" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+    error_exit "INVALID_INPUT" "the folder is not a Git repository" 2
+  common="${common:A}"
+  if [[ "$(git -C "$folder" rev-parse --is-bare-repository)" == true ]]; then
+    [[ "$folder" == "$common" ]] || error_exit "INVALID_INPUT" "select the bare repository root" 2
+  else
+    top="$(git -C "$folder" rev-parse --show-toplevel 2>/dev/null)" || error_exit "INVALID_INPUT" "select the repository root" 2
+    [[ "$folder" == "${top:A}" ]] || error_exit "INVALID_INPUT" "select the repository root" 2
+  fi
+  if [[ "${common:t}" == .git ]]; then repo="${common:h:t}"; else repo="${${common:t}%.git}"; fi
+  validate_name "$repo" "repository"
+  registry="$(git_dir_for "$repo")"
+  mkdir -p "$HERD_ROOT" || error_exit "IO_ERROR" "cannot open the repository registry" 5
+  if [[ ! "$registry" -ef "$common" ]]; then
+    # os.symlink fails atomically for any existing entry, including a directory.
+    python3 -I -c 'import os, sys; os.symlink(sys.argv[1], sys.argv[2])' "$common" "$registry" 2>/dev/null ||
+      [[ "$registry" -ef "$common" ]] || error_exit "REPO_EXISTS" "cannot register '$repo' at '$registry'; check for an existing entry" 3
+  fi
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    json_escape "$repo"; local name_json="$REPLY"
+    json_escape "$common"
+    format_json "{\"success\":true,\"repo\":\"$name_json\",\"path\":\"$REPLY\"}"
+  else
+    ok "Registered $repo"
+  fi
+}
+
+_clone_requested_worktree() {
+  local git_dir="$1" repo="$2" initial_branch="$3"
+  if git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$initial_branch"; then
+    info "Creating worktree for ${C_GREEN}$initial_branch${C_RESET}..."
+    cmd_add "$repo" "$initial_branch" "origin/$initial_branch"
+  else
+    # Prefer the configured DEFAULT_BASE (normalised to origin/<name>), then
+    # fall back to the conventional staging → main → master ladder.
+    local base_branch=""
+    local default_base_name="${DEFAULT_BASE#origin/}"
+    if [[ -n "$default_base_name" ]] && git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$default_base_name" 2>/dev/null; then
+      base_branch="origin/$default_base_name"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
+      base_branch="origin/staging"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
+      base_branch="origin/main"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
+      base_branch="origin/master"
+    else
+      error_exit "BRANCH_NOT_FOUND" "branch '$initial_branch' not found on remote and no default base branch available" 3
+    fi
+    info "Creating new branch ${C_GREEN}$initial_branch${C_RESET} from $base_branch..."
+    cmd_add "$repo" "$initial_branch" "$base_branch"
+  fi
 }
 
 # cmd_clone — Clone a repository as a bare repo and optionally create an initial worktree
@@ -673,12 +880,12 @@ cmd_clone() {
 
   local git_dir; git_dir="$(git_dir_for "$repo")"
 
-  [[ ! -d "$git_dir" ]] || error_exit "REPO_EXISTS" "bare repo already exists at '$git_dir'" 3
+  [[ ! -e "$git_dir" && ! -L "$git_dir" ]] || error_exit "REPO_EXISTS" "bare repo already exists at '$git_dir'" 3
 
   # For JSON output, capture errors and output structured response
   if [[ "$JSON_OUTPUT" == true ]]; then
     local clone_output clone_exit=0
-    clone_output=$(GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git clone --bare "$url" "$git_dir" 2>&1) || clone_exit=$?
+    clone_output=$(git clone --bare "$url" "$git_dir" 2>&1) || clone_exit=$?
 
     if [[ $clone_exit -ne 0 ]]; then
       json_escape "$repo"; local _je_repo="$REPLY"
@@ -689,15 +896,27 @@ cmd_clone() {
     fi
 
     # Configure fetch to get all branches
-    /usr/bin/git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+    git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
 
     # Fetch all branches (ignore errors for JSON - already cloned)
-    GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git --git-dir="$git_dir" fetch --all --prune 2>/dev/null || true
+    git --git-dir="$git_dir" fetch --all --prune 2>/dev/null || true
 
+    local created=true message="Repository cloned successfully"
+    if [[ -n "$initial_branch" ]]; then
+      if ( _clone_requested_worktree "$git_dir" "$repo" "$initial_branch" ) >&2 &&
+          [[ -n "$(resolve_worktree_path "$repo" "$initial_branch")" ]]; then
+        message="Repository cloned and worktree created for '$initial_branch'"
+      else
+        created=false
+        message="Repository cloned, but the initial worktree for '$initial_branch' could not be created"
+      fi
+    fi
     json_escape "$repo"; local _je_repo2="$REPLY"
     json_escape "$git_dir"; local _je_dir2="$REPLY"
-    print -r -- "{\"success\": true, \"repo\": \"$_je_repo2\", \"path\": \"$_je_dir2\", \"message\": \"Repository cloned successfully\"}"
-    return 0
+    json_escape "$message"
+    print -r -- "{\"success\": $created, \"repo\": \"$_je_repo2\", \"path\": \"$_je_dir2\", \"message\": \"$REPLY\"}"
+    [[ "$created" == true ]]
+    return $?
   fi
 
   # Non-JSON output (original behaviour)
@@ -708,14 +927,14 @@ cmd_clone() {
   transaction_start
 
   info "Cloning ${C_CYAN}$url${C_RESET} as bare repo..."
-  GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git clone --bare "$url" "$git_dir"
+  git clone --bare "$url" "$git_dir"
   transaction_register _undo_clone "$git_dir"
 
   # Configure fetch to get all branches
-  /usr/bin/git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+  git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
 
   info "Fetching all branches..."
-  with_retry 3 env GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git --git-dir="$git_dir" fetch --all --prune || \
+  with_retry 3 git --git-dir="$git_dir" fetch --all --prune || \
     error_exit "GIT_ERROR" "failed to fetch branches after 3 attempts" 4
 
   # Bare repo is complete — commit so the clone survives even if a later
@@ -725,40 +944,17 @@ cmd_clone() {
   print -r -- ""
   ok "Bare repo created at ${C_CYAN}$git_dir${C_RESET}"
 
-  # If specific branch requested, create worktree for it
   if [[ -n "$initial_branch" ]]; then
-    print -r -- ""
-    if /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$initial_branch"; then
-      info "Creating worktree for ${C_GREEN}$initial_branch${C_RESET}..."
-      cmd_add "$repo" "$initial_branch" "origin/$initial_branch"
-    else
-      # Prefer the configured DEFAULT_BASE (normalised to origin/<name>), then
-      # fall back to the conventional staging → main → master ladder.
-      local base_branch=""
-      local default_base_name="${DEFAULT_BASE#origin/}"
-      if [[ -n "$default_base_name" ]] && /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$default_base_name" 2>/dev/null; then
-        base_branch="origin/$default_base_name"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
-        base_branch="origin/staging"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
-        base_branch="origin/main"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
-        base_branch="origin/master"
-      else
-        error_exit "BRANCH_NOT_FOUND" "branch '$initial_branch' not found on remote and no default base branch available" 3
-      fi
-      info "Creating new branch ${C_GREEN}$initial_branch${C_RESET} from $base_branch..."
-      cmd_add "$repo" "$initial_branch" "$base_branch"
-    fi
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
+    _clone_requested_worktree "$git_dir" "$repo" "$initial_branch"
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
     print -r -- ""
     info "Found staging branch - creating worktree..."
     cmd_add "$repo" "staging" "origin/staging"
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
     print -r -- ""
     info "Found main branch - creating worktree..."
     cmd_add "$repo" "main" "origin/main"
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
     print -r -- ""
     info "Found master branch - creating worktree..."
     cmd_add "$repo" "master" "origin/master"
@@ -770,7 +966,7 @@ cmd_clone() {
   notify "grove clone" "Repository $repo cloned successfully"
 }
 
-# cmd_fresh — Refresh a worktree by running migrate:fresh, npm ci, and build
+# cmd_fresh — Refresh a worktree's dependencies and assets, preserving databases
 cmd_fresh() {
   local repo="${1:-}"; local branch="${2:-}"
 
@@ -807,29 +1003,10 @@ cmd_fresh() {
   print -r -- "${C_BOLD}Refreshing ${C_CYAN}$repo${C_RESET} / ${C_MAGENTA}$branch${C_RESET}"
   print -r -- ""
 
-  # Run migrate:fresh --seed (with confirmation unless forced). Declining
-  # skips only the database step; npm ci and the build below still run.
+  # Laravel may select a different database through cached configuration,
+  # connection URLs or environment overrides. A sidecar cannot authorise a reset.
   if [[ -f "artisan" ]]; then
-    local run_migrate=true
-    if [[ "$FORCE" == false ]]; then
-      warn "This will DROP ALL TABLES in the database!"
-      print -n "${C_YELLOW}Continue with migrate:fresh? [y/N]${C_RESET} "
-      local response
-      read -r response
-      if [[ ! "$response" =~ ^[Yy]$ ]]; then
-        warn "Skipping migrate:fresh"
-        run_migrate=false
-      fi
-    fi
-
-    if [[ "$run_migrate" == true ]]; then
-      info "Running migrate:fresh --seed..."
-      if php artisan migrate:fresh --seed; then
-        ok "Database refreshed"
-      else
-        warn "migrate:fresh --seed failed"
-      fi
-    fi
+    dim "  Database preserved; fresh refreshes dependencies and assets only"
   fi
 
   # Run npm ci
@@ -838,14 +1015,14 @@ cmd_fresh() {
     if npm ci; then
       ok "npm dependencies installed"
     else
-      warn "npm ci failed"
+      error_exit "COMMAND_FAILED" "npm ci failed" 5
     fi
 
     info "Running npm run build..."
     if npm run build; then
       ok "Assets built"
     else
-      warn "npm run build failed"
+      error_exit "COMMAND_FAILED" "npm run build failed" 5
     fi
   fi
 
@@ -865,7 +1042,7 @@ cmd_fresh() {
 #
 # Args: $1 = git_dir, $2 = repo, $3 = new_container, $4 = wt_path, $5 = branch
 # Returns: 0 = migrated, 2 = skipped (already migrated / not old layout),
-#          1 = attempted but failed or destination exists (count as neither).
+#          1 = attempted but failed or destination exists.
 _restructure_migrate_one() {
   local git_dir="$1" repo="$2" new_container="$3" wt_path="$4" branch="$5"
   local folder="${wt_path:t}"
@@ -887,9 +1064,19 @@ _restructure_migrate_one() {
   local new_site_name; new_site_name="$(site_name_for "$repo" "$branch")"
   local new_path="$new_container/$new_site_name"
 
-  if [[ -d "$new_path" ]]; then
+  if [[ -e "$new_path" || -L "$new_path" || -L "$new_container" ]]; then
     warn "Cannot migrate $branch: destination already exists at $new_path"
     return 1
+  fi
+
+  local current_link
+  if current_link="$(worktree_current_link_for "$wt_path")"; then
+    warn "Cannot migrate $branch while '$current_link' selects it. Switch the live site first."
+    return 1
+  fi
+
+  if command -v herd >/dev/null 2>&1; then
+    grove_herd_site available "$new_site_name" "$new_path" || return 1
   fi
 
   info "Migrating: ${C_MAGENTA}$branch${C_RESET}"
@@ -907,14 +1094,20 @@ _restructure_migrate_one() {
 
   # Update Herd site (unsecure old, secure new) and rewrite APP_URL in .env
   if command -v herd >/dev/null 2>&1; then
-    herd unsecure "$folder" 2>/dev/null || true
-    herd secure "$new_site_name" 2>/dev/null || true
+    grove_herd_site claim "$new_site_name" "$new_path" || return 1
+    herd secure "$new_site_name" 2>/dev/null || return 1
+    if grove_herd_site owned "$folder" "$wt_path" 2>/dev/null; then
+      unsecure_site "$folder" "$wt_path" || return 1
+    fi
     dim "  Updated Herd SSL for $new_site_name"
 
     # Update APP_URL in .env if it exists (line-anchored — preserves all other keys)
     local new_url="https://${new_site_name}.test"
     if _update_env_app_url "$new_path/.env" "$new_url"; then
       dim "  Updated APP_URL in .env"
+    elif (( $? != 1 )); then
+      warn "  Could not update APP_URL in '$new_path/.env'"
+      return 1
     fi
   fi
 
@@ -949,7 +1142,7 @@ cmd_restructure() {
   local out; out="$(git --git-dir="$git_dir" worktree list --porcelain 2>/dev/null)" || error_exit "GIT_ERROR" "failed to list worktrees" 4
 
   local wt_path="" branch=""
-  local -i migrated=0 skipped=0
+  local -i migrated=0 skipped=0 failed=0
   local line="" migrate_rc=0
   while IFS= read -r line; do
     if [[ -z "$line" ]]; then
@@ -960,6 +1153,7 @@ cmd_restructure() {
         case "$migrate_rc" in
           0) migrated+=1 ;;
           2) skipped+=1 ;;
+          *) failed+=1 ;;
         esac
       fi
       wt_path=""
@@ -978,10 +1172,15 @@ cmd_restructure() {
     case "$migrate_rc" in
       0) migrated+=1 ;;
       2) skipped+=1 ;;
+      *) failed+=1 ;;
     esac
   fi
 
   print -r -- ""
+  if (( failed > 0 )); then
+    warn "Migration finished: $migrated migrated, $skipped skipped, $failed failed"
+    return 1
+  fi
   ok "Migration complete: ${C_GREEN}$migrated${C_RESET} migrated, ${C_DIM}$skipped${C_RESET} skipped"
   print -r -- ""
 }

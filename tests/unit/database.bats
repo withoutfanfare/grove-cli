@@ -6,11 +6,6 @@
 # - long branch names are hashed and stay within MySQL's 64-char limit
 # - the normal <repo>__<branch_slug> shape is preserved
 #
-# NOTE: tests/test-helper.bash provides a bash reimplementation of db_name_for()
-# for the existing suite. To exercise the *fixed* behaviour without editing the
-# shared helper, this file defines a local db_name_for() that mirrors the real
-# zsh implementation in lib/05-database.sh.
-
 load '../test-helper'
 
 setup() {
@@ -21,44 +16,8 @@ teardown() {
   teardown_test_environment
 }
 
-# Mirror of the fixed lib/05-database.sh db_name_for() (bash form for BATS).
-# Overrides the helper's version for the tests in this file only.
-db_name_for() {
-  local repo="$1"
-  local branch="$2"
-
-  # Defence-in-depth: strip backticks before building the name.
-  repo="${repo//\`/}"
-  branch="${branch//\`/}"
-
-  local slug
-  slug="$(slugify_branch "$branch")"
-
-  local db_name="${repo}__${slug}"
-  db_name="${db_name//-/_}"
-
-  if (( ${#db_name} > 64 )); then
-    local hash
-    hash="$(echo -n "$slug" | { md5sum 2>/dev/null || md5 2>/dev/null; } | cut -c1-8)"
-    # Guard against an empty hash.
-    if [[ -z "$hash" ]]; then
-      hash="${#slug}"
-    fi
-    # Reserve 10 chars: "__" (2) + 8-char hash.
-    local max_repo_len=$((64 - 10))
-    if (( ${#repo} < max_repo_len )); then
-      max_repo_len=${#repo}
-    fi
-    if (( max_repo_len < 5 )); then
-      max_repo_len=5
-    fi
-    local truncated_repo="${repo:0:$max_repo_len}"
-    db_name="${truncated_repo}__${hash}"
-    db_name="${db_name//-/_}"
-  fi
-
-  echo "$db_name"
-}
+# Existing worktrees can still resolve the name produced by earlier releases.
+db_name_for() { grove_naming legacy_db_name_for "$@"; }
 
 # ============================================================================
 # Backtick neutralisation (defence-in-depth)
@@ -151,7 +110,8 @@ exit 0
 EOF
   chmod +x "$TEST_TEMP_DIR/bin/mysql"
 
-  run env PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" zsh -c '
+  rm "$GROVE_TEST_BIN/mysqldump"
+  run env PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh -c '
     warn() { print -r -- "$*"; }
     dim() { :; }
     source "$1/lib/05-database.sh"
@@ -178,7 +138,7 @@ exit 0
 EOF
   chmod +x "$TEST_TEMP_DIR/bin/mysql" "$TEST_TEMP_DIR/bin/mysqldump"
 
-  run env PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" zsh -c '
+  run env PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh -c '
     warn() { print -r -- "$*"; }
     dim() { :; }
     source "$1/lib/05-database.sh"
@@ -205,7 +165,7 @@ printf '%s\n' '-- disposable dump'
 EOF
   chmod +x "$TEST_TEMP_DIR/bin/mysql" "$TEST_TEMP_DIR/bin/mysqldump"
 
-  run env PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" zsh -c '
+  run env PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh -c '
     warn() { print -r -- "$*"; }
     dim() { :; }
     info() { :; }
@@ -236,7 +196,7 @@ exit 0
 EOF
   chmod +x "$TEST_TEMP_DIR/bin/mysql"
 
-  run env PATH="$TEST_TEMP_DIR/bin:/usr/bin:/bin" zsh -c '
+  run env PATH="$TEST_TEMP_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh -c '
     warn() { print -r -- "$*"; }
     dim() { :; }
     source "$1/lib/05-database.sh"

@@ -34,6 +34,35 @@ _core() {
   "
 }
 
+@test "load_config: exported HERD_ROOT wins over global and project config" {
+  printf 'HERD_ROOT=/wrong/global\n' > "$GROVE_CONFIG"
+  printf 'HERD_ROOT=/wrong/project\nDEFAULT_BASE=origin/project\n' > "$HERD_ROOT/.groveconfig"
+  _core "source '$GROVE_ROOT/lib/00-header.sh'; load_config; print -r -- \"\$HERD_ROOT|\$DEFAULT_BASE\""
+  [ "$status" -eq 0 ]
+  [ "$output" = "$HERD_ROOT|origin/project" ]
+}
+
+@test "load_config: global HERD_ROOT is used when environment is unset" {
+  local root="$HERD_ROOT"
+  printf 'HERD_ROOT=%s\n' "$root" > "$GROVE_CONFIG"
+  unset HERD_ROOT
+  _core "source '$GROVE_ROOT/lib/00-header.sh'; load_config; print -r -- \"\$HERD_ROOT\""
+  [ "$status" -eq 0 ]
+  [ "$output" = "$root" ]
+}
+
+@test "Herd skip prevents service and application restart" {
+  _core 'herd() { print unexpected-herd; }; osascript() { print unexpected-app; }; GROVE_SKIP_HERD=true; restart_herd_service; print skipped'
+  [ "$status" -eq 0 ]
+  [ "$output" = "skipped" ]
+}
+
+@test "Herd restart still runs when not skipped" {
+  _core 'info() { :; }; dim() { :; }; ok() { :; }; herd() { print herd >> "$TEST_TEMP_DIR/restarts"; }; osascript() { cat >/dev/null; print app >> "$TEST_TEMP_DIR/restarts"; }; GROVE_SKIP_HERD=false; restart_herd_service'
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_TEMP_DIR/restarts")" = $'herd\napp' ]
+}
+
 # ============================================================================
 # to_json_bool — loose value -> strict JSON boolean
 # ============================================================================
@@ -153,7 +182,7 @@ _core() {
   printf '%s\n' 'DB_PASSWORD="pa\"ss#word" # local credential' > "$cfg"
   _core "_apply() { [[ \"\$1\" == DB_PASSWORD ]] && print -r -- \"VAL=\$2\"; }; _read_config_pairs '$cfg' _apply"
   [ "$status" -eq 0 ]
-  [[ "$output" == *'VAL=pa\"ss#word'* ]]
+  [[ "$output" == *'VAL=pa"ss#word'* ]]
 }
 
 @test "config value with trailing ' # comment' strips only the comment" {

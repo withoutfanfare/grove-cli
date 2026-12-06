@@ -293,3 +293,15 @@ EOF
   [[ "$output" != *'"enabled": 1'* ]]
   [[ "$output" != *'"herd_enabled": yes'* ]]
 }
+
+@test "noclobber preserves other aliases and groups during rewrites" {
+  mkdir -p "$TEST_TEMP_DIR/.grove"
+  for kind in alias group; do
+    local file="$TEST_TEMP_DIR/.grove/groups"
+    [[ "$kind" != alias ]] || file="$TEST_TEMP_DIR/.grove/aliases"
+    printf 'keep=repo\nremove=repo\n' > "$file"
+    run_cfg "setopt noclobber; cmd_$kind rm remove"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$file")" = 'keep=repo' ]
+  done
+}

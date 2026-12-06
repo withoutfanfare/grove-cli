@@ -126,3 +126,95 @@ run_zsh() {
   run_zsh "remote_branch_exists '$gitdir' 'totallymissing'"
   [ "$status" -ne 0 ]
 }
+
+# A worktree whose files are offloaded to iCloud can stall `git status` for
+# minutes; the listing must give up on it rather than hang.
+@test "_worktree_status_record: gives up on a git status that hangs" {
+  mkdir -p "$TEST_TEMP_DIR/slowbin"
+  printf '#!/bin/sh\nexec sleep 15\n' > "$TEST_TEMP_DIR/slowbin/git"
+  chmod +x "$TEST_TEMP_DIR/slowbin/git"
+  local started=$SECONDS
+  run env PATH="$TEST_TEMP_DIR/slowbin:$PATH" GROVE_STATUS_TIMEOUT=1 \
+    zsh -c "source '$GIT_FNS'; _worktree_status_record '$REPO' ''"
+  [ "$status" -eq 1 ]
+  [ $((SECONDS - started)) -lt 10 ]
+}
+
+@test "git_status_bounded: refuses at once a worktree the collection already failed on" {
+  mkdir -p "$TEST_TEMP_DIR/slowbin"
+  printf '#!/bin/sh\nexec sleep 15\n' > "$TEST_TEMP_DIR/slowbin/git"
+  chmod +x "$TEST_TEMP_DIR/slowbin/git"
+  local started=$SECONDS
+  run env PATH="$TEST_TEMP_DIR/slowbin:$PATH" GROVE_STATUS_TIMEOUT=5 \
+    zsh -c "source '$GIT_FNS'; _GROVE_STATUS_UNREADABLE[$REPO]=1; git_status_bounded '$REPO' --porcelain"
+  [ "$status" -eq 1 ]
+  [ $((SECONDS - started)) -lt 3 ]
+}
+
+# iCloud-offloaded files keep their size and modified time but change ctime and
+# inode. Comparing those would make git read, and so download, every file.
+@test "git_status_bounded: compares only size and modified time" {
+  mkdir -p "$TEST_TEMP_DIR/argsbin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s/git-args"\n' "$TEST_TEMP_DIR" > "$TEST_TEMP_DIR/argsbin/git"
+  chmod +x "$TEST_TEMP_DIR/argsbin/git"
+  run env PATH="$TEST_TEMP_DIR/argsbin:$PATH" zsh -c "source '$GIT_FNS'; git_status_bounded '$REPO' --porcelain"
+  [ "$status" -eq 0 ]
+  grep -q 'core.checkStat=minimal' "$TEST_TEMP_DIR/git-args"
+  grep -q 'core.trustctime=false' "$TEST_TEMP_DIR/git-args"
+}
+
+@test "git_status_bounded: still sees an edit that keeps the file's size" {
+  echo one > "$REPO/tracked-same-size"
+  touch -t 202001010101 "$REPO/tracked-same-size"
+  git -C "$REPO" add tracked-same-size
+  git -C "$REPO" -c user.name=t -c user.email=t@example.test commit -qm tracked
+  echo two > "$REPO/tracked-same-size"
+  touch -t 202002020202 "$REPO/tracked-same-size"
+  run zsh -c "source '$GIT_FNS'; git_status_bounded '$REPO' --porcelain"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"M tracked-same-size"* ]]
+}
+
+@test "git_status_bounded: a git that cannot start is a failure, not a clean result" {
+  mkdir -p "$TEST_TEMP_DIR/nogit"
+  ln -s "$(command -v perl)" "$TEST_TEMP_DIR/nogit/perl"
+  bats_require_minimum_version 1.5.0
+  run -127 env PATH="$TEST_TEMP_DIR/nogit" "$(command -v zsh)" -c "source '$GIT_FNS'; git_status_bounded '$REPO' --porcelain"
+}
+
+@test "git_status_bounded: a time limit that would disable the alarm falls back to 10s" {
+  mkdir -p "$TEST_TEMP_DIR/perlbin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$3" >> "%s/limit"\n' "$TEST_TEMP_DIR" > "$TEST_TEMP_DIR/perlbin/perl"
+  chmod +x "$TEST_TEMP_DIR/perlbin/perl"
+  local bad
+  for bad in 0 0.5 abc; do
+    run env PATH="$TEST_TEMP_DIR/perlbin:$PATH" GROVE_STATUS_TIMEOUT="$bad" zsh -c "source '$GIT_FNS'; git_status_bounded '$REPO' --porcelain"
+    [ "$status" -eq 0 ]
+  done
+  [ "$(sort -u "$TEST_TEMP_DIR/limit")" = "10" ]
+}
+
+@test "git_status_bounded: still reads status where perl is not installed" {
+  mkdir -p "$TEST_TEMP_DIR/noperl"
+  printf '#!/bin/sh\necho read-without-perl\n' > "$TEST_TEMP_DIR/noperl/git"
+  chmod +x "$TEST_TEMP_DIR/noperl/git"
+  run env PATH="$TEST_TEMP_DIR/noperl" "$(command -v zsh)" -c "source '$GIT_FNS'; git_status_bounded '$REPO' --porcelain"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *read-without-perl* ]]
+}
+
+@test "git_status_bounded: without perl, timeout carries the time limit" {
+  mkdir -p "$TEST_TEMP_DIR/noperl"
+  printf '#!/bin/sh\necho "limit=$1 via timeout"\n' > "$TEST_TEMP_DIR/noperl/timeout"
+  chmod +x "$TEST_TEMP_DIR/noperl/timeout"
+  run env PATH="$TEST_TEMP_DIR/noperl" GROVE_STATUS_TIMEOUT=7 "$(command -v zsh)" -c "source '$GIT_FNS'; git_status_bounded '$REPO' --porcelain"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"limit=7 via timeout"* ]]
+}
+
+@test "ensuring the fetch refspec leaves repositories without origin alone" {
+  git -C "$REPO" remote add upstream "$TEST_TEMP_DIR"
+  run_zsh "ensure_fetch_refspec '$REPO/.git'"
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$REPO" remote)" = upstream ]
+}

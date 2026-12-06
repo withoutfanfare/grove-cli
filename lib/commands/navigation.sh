@@ -93,6 +93,14 @@ resolve_repo_arg() {
 }
 
 # cmd_code — Open a worktree in the configured editor
+editor_arguments() {
+  if command -v -- "$DEFAULT_EDITOR" >/dev/null 2>&1; then
+    reply=("$DEFAULT_EDITOR")
+  else
+    reply=("${(@Q)${(z)DEFAULT_EDITOR}}")
+  fi
+}
+
 cmd_code() {
   local repo="${1:-}"; local branch="${2:-}"
 
@@ -130,21 +138,22 @@ cmd_code() {
     error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
   [[ -d "$wt_path" ]] || die_wt_not_found "$repo" "$wt_path"
 
-  local editor="$DEFAULT_EDITOR"
+  local -a reply
+  editor_arguments
 
   # Detect available editor
-  if ! command -v "$editor" >/dev/null 2>&1; then
+  if ! command -v -- "${reply[1]}" >/dev/null 2>&1; then
     if command -v cursor >/dev/null 2>&1; then
-      editor="cursor"
+      reply=(cursor)
     elif command -v code >/dev/null 2>&1; then
-      editor="code"
+      reply=(code)
     else
       error_exit "IO_ERROR" "no editor found, install VS Code or Cursor, or set GROVE_EDITOR" 5
     fi
   fi
 
-  info "Opening in ${C_BOLD}$editor${C_RESET}..."
-  "$editor" "$wt_path"
+  info "Opening in ${C_BOLD}${(j: :)reply}${C_RESET}..."
+  "${reply[@]}" "$wt_path"
 }
 
 # cmd_open — Open a worktree's URL in the default browser
@@ -276,17 +285,23 @@ cmd_switch() {
   # Resolve the URL (shared with open): .env APP_URL when valid, else url_for
   local url; url="$(worktree_url "$repo" "$branch" "$wt_path")"
 
+  # Unknown is fine here: switching never touches a database. The name only
+  # feeds post-switch hooks, which skip_hooks_without_database guards.
+  local db_name; db_name="$(worktree_database_for "$repo" "$branch" "$wt_path")" || db_name=""
+
   # Print path for cd (user can use: cd "$(grove switch ...)")
   print -r -- "$wt_path"
 
   # Run post-switch hooks (updates -current symlink, restarts services, etc.)
   # Hook output goes to stderr so it doesn't interfere with path output for cd
-  run_hooks "post-switch" "$repo" "$branch" "$wt_path" "$url" "" >&2
+  skip_hooks_without_database "post-switch" "$repo" "$branch" "$db_name" ||
+    run_hooks "post-switch" "$repo" "$branch" "$wt_path" "$url" "$db_name" >&2
 
   # Open in editor (fully detached from subshell)
-  local editor="$DEFAULT_EDITOR"
-  if command -v "$editor" >/dev/null 2>&1; then
-    (nohup "$editor" "$wt_path" >/dev/null 2>&1 &)
+  local -a reply
+  editor_arguments
+  if command -v -- "${reply[1]}" >/dev/null 2>&1; then
+    (nohup "${reply[@]}" "$wt_path" >/dev/null 2>&1 &)
   fi
 
   # Open in browser (fully detached from subshell)

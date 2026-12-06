@@ -51,13 +51,13 @@ if ! database_exists=$(MYSQL_PWD="${DB_PASSWORD:-}" "${mysql_cmd[@]}" \
   exit 1
 fi
 if [[ "$database_exists" == "1" ]]; then
-  echo "  Database already exists: ${GROVE_DB_NAME}"
-  exit 0
+  echo "  Refusing existing database: ${GROVE_DB_NAME}" >&2
+  exit 1
 fi
 
 # Create database
 if MYSQL_PWD="${DB_PASSWORD:-}" "${mysql_cmd[@]}" \
-    -e "CREATE DATABASE IF NOT EXISTS \`${GROVE_DB_NAME}\`;" 2>/dev/null; then
+    -e "CREATE DATABASE \`${GROVE_DB_NAME}\`;" 2>/dev/null; then
   echo "  Created database: ${GROVE_DB_NAME}"
   exit 0
 else

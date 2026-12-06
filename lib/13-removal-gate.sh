@@ -22,8 +22,15 @@
 # chose, so it fails instead.
 removal_check_binary() {
   if [[ -n "${GROVE_REMOVAL_CHECK_BIN:-}" ]]; then
-    command -v "$GROVE_REMOVAL_CHECK_BIN" >/dev/null 2>&1 || return 1
-    print -r -- "$GROVE_REMOVAL_CHECK_BIN"
+    local resolved
+    resolved="$(command -v -- "$GROVE_REMOVAL_CHECK_BIN")" || return 1
+    [[ "$resolved" == */* && -f "$resolved" && -x "$resolved" ]] || return 1
+    print -r -- "${resolved:a}"
+    return 0
+  fi
+
+  if (( $+functions[bundled_removal_check] )); then
+    print -r -- bundled_removal_check
     return 0
   fi
 
@@ -66,7 +73,9 @@ removal_gate() {
   fi
 
   local verdict=""
-  verdict="$("$gate" "$wt_path" 2>&1)" && return 0
+  local -a flags=()
+  [[ "$gate" == bundled_removal_check && "${KEEP_IGNORED:-false}" == true ]] && flags+=(--keep-ignored)
+  verdict="$("$gate" "$wt_path" "${flags[@]}" 2>&1)" && return 0
   REPLY="$verdict"
   return 1
 }

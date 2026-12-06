@@ -97,6 +97,10 @@ run_grove() {
   [ "$status" -ne 0 ]
   [[ "$output" != *"grove version"* ]]
 
+  run_grove exec app main printf '%s|' --json number --pretty
+  [ "$status" -eq 0 ]
+  [ "$output" = "--json|number|--pretty|" ]
+
   # Flags grove does not know pass through; `--` passes grove's own verbatim.
   run_grove exec app main printf '%s|' -la --force-recreate
   [ "$status" -eq 0 ]
@@ -126,13 +130,14 @@ run_grove() {
   git --git-dir="$HERD_ROOT/app.git" worktree add -q "$HERD_ROOT/app--main" main
   printf 'DEFAULT_BASE=origin/x:y\n' > "$HERD_ROOT/app.git/.groveconfig"
 
-  run --separate-stderr zsh -c "HERD_ROOT='$HERD_ROOT' NO_COLOR=1 zsh '$GROVE_SCRIPT' ls app --json"
+  run --separate-stderr zsh -c "HERD_ROOT='$HERD_ROOT' NO_COLOR=1 GROVE_BASE_DEFAULT=main zsh '$GROVE_SCRIPT' ls app --json"
   [ "$status" -eq 0 ]
   echo "$output" | python3 -c "
 import json, sys
 row = json.load(sys.stdin)[0]
 assert isinstance(row['health_score'], int), row
 assert row['health_grade'] in 'ABCDF', row
+assert row['base_ref'] == 'main' and row['merged'] is True, row
 "
   [[ "$stderr" == *"Invalid DEFAULT_BASE"* ]]
 }
@@ -293,7 +298,7 @@ assert row['health_grade'] in 'ABCDF', row
 
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \
-    PATH="/usr/bin:/bin" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     HERD_ROOT="$HERD_ROOT" \
     GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
     GROVE_TEMPLATES_DIR="$TEST_TEMP_DIR/.grove/templates" \
@@ -303,15 +308,15 @@ assert row['health_grade'] in 'ABCDF', row
   [ "$status" -eq 0 ]
   OUTPUT="$output" python3 -c 'import json, os; json.loads(os.environ["OUTPUT"])'
   [[ "$stderr" == *"post-add-hook-output"* ]]
-  [[ "$output" == *"\"path\": \"$HERD_ROOT/testrepo-worktrees/pci-auth\""* ]]
-  [[ "$output" == *'"url": "https://pci-auth.test"'* ]]
-  [[ "$output" == *'"database": "testrepo__pci_auth"'* ]]
-  [[ "$output" == *"\"branch\": \"$branch\""* ]]
-  [ "$(git -C "$HERD_ROOT/testrepo-worktrees/pci-auth" branch --show-current)" = "$branch" ]
+  local wt db
+  wt="$(worktree_path_for testrepo "$branch" pci-auth)"
+  db="$(db_name_for testrepo "$branch" "" pci-auth)"
+  OUTPUT="$output" python3 -c 'import json, os, sys; r=json.loads(os.environ["OUTPUT"]); wt, db, branch=sys.argv[1:]; assert r == {"path":wt,"url":"https://"+os.path.basename(wt)+".test","branch":branch,"database":db}' "$wt" "$db" "$branch"
+  [ "$(git -C "$wt" branch --show-current)" = "$branch" ]
 
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \
-    PATH="/usr/bin:/bin" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     HERD_ROOT="$HERD_ROOT" \
     GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
     GROVE_TEMPLATES_DIR="$TEST_TEMP_DIR/.grove/templates" \
@@ -321,6 +326,66 @@ assert row['health_grade'] in 'ABCDF', row
   [ "$status" -eq 0 ]
   OUTPUT="$output" python3 -c 'import json, os; json.loads(os.environ["OUTPUT"])'
   [[ "$stderr" == *"post-rm-hook-output"* ]]
+}
+
+@test "rm --dry-run: previews the removal and changes nothing" {
+  local seed="$TEST_TEMP_DIR/seed"
+  local branch="feature/preview"
+  local wt_path="$HERD_ROOT/testrepo-worktrees/feature-preview"
+  local marker="$TEST_TEMP_DIR/hooks-ran"
+  mkdir -p "$TEST_TEMP_DIR/home"
+  git init -q -b main "$seed"
+  git -C "$seed" config user.email test@example.invalid
+  git -C "$seed" config user.name Grove-Test
+  git -C "$seed" commit -q --allow-empty -m init
+  git clone -q --bare "$seed" "$HERD_ROOT/testrepo.git"
+  git --git-dir="$HERD_ROOT/testrepo.git" worktree add -q -b "$branch" "$wt_path" HEAD
+
+  # Each hook leaves a mark, so a hook that runs cannot go unnoticed.
+  printf 'testrepo__feature_preview\n' > "$(git -C "$wt_path" rev-parse --git-path grove-database)"
+  mkdir -p "$GROVE_HOOKS_DIR/pre-rm.d" "$GROVE_HOOKS_DIR/post-rm.d"
+  printf '#!/bin/sh\necho pre-rm >> "%s"\n' "$marker" > "$GROVE_HOOKS_DIR/pre-rm.d/01-mark.sh"
+  printf '#!/bin/sh\necho post-rm >> "%s"\n' "$marker" > "$GROVE_HOOKS_DIR/post-rm.d/02-drop-database.sh"
+  chmod +x "$GROVE_HOOKS_DIR/pre-rm.d/01-mark.sh" "$GROVE_HOOKS_DIR/post-rm.d/02-drop-database.sh"
+
+  run --separate-stderr env \
+    HOME="$TEST_TEMP_DIR/home" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
+    HERD_ROOT="$HERD_ROOT" \
+    GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
+    NO_COLOR=1 \
+    zsh "$GROVE_SCRIPT" rm testrepo "$branch" --dry-run --delete-branch --drop-db
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Dry Run Preview"* ]]
+  [[ "$output" == *"$wt_path"* ]]
+  [[ "$output" == *"02-drop-database.sh"* ]]
+  [[ "$output" != *"Worktree removed"* ]]
+  [ ! -e "$marker" ]
+  [ -d "$wt_path" ]
+  git --git-dir="$HERD_ROOT/testrepo.git" worktree list | grep -qF "$wt_path"
+  git --git-dir="$HERD_ROOT/testrepo.git" show-ref --verify --quiet "refs/heads/$branch"
+
+  # The real removal still works, and runs the hooks the preview listed.
+  run --separate-stderr env \
+    HOME="$TEST_TEMP_DIR/home" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
+    HERD_ROOT="$HERD_ROOT" \
+    GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
+    NO_COLOR=1 \
+    zsh "$GROVE_SCRIPT" rm testrepo "$branch" --delete-branch
+
+  [ "$status" -eq 0 ]
+  [ ! -d "$wt_path" ]
+  ! git --git-dir="$HERD_ROOT/testrepo.git" show-ref --verify --quiet "refs/heads/$branch"
+  [ "$(cat "$marker")" = "$(printf 'pre-rm\npost-rm')" ]
+}
+
+@test "--dry-run: refused by commands that cannot preview" {
+  run_grove pull testrepo main --dry-run
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"--dry-run"* ]]
+  [[ "$output" == *"pull"* ]]
 }
 
 # ============================================================================
@@ -421,4 +486,53 @@ import json, sys
 w = json.load(sys.stdin)['worktrees'][0]
 assert 'behind:6' in w['issues'] and 'changes:1' in w['issues'], w
 "
+}
+
+@test "unknown flags use structured errors when json comes later" {
+  run_grove health --invalid-option --json
+  [ "$status" -ne 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["success"] is False'
+}
+
+@test "help places trust commands before flags and lists services switch" {
+  run_grove --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *prune-plan*FLAGS* ]]
+  [[ "$output" == *'horizon, logs, doctor, switch'* ]]
+}
+
+@test "config escapes protected branch patterns in JSON" {
+  printf '%s\n' "PROTECTED_BRANCHES='main feature\"x'" > "$GROVE_CONFIG"
+  run_grove config --json
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert "feature\"x" in json.load(sys.stdin)["data"]["protected_branches"]'
+}
+
+@test "fetch can identify the repository of a detached worktree" {
+  local seed="$TEST_TEMP_DIR/detached-seed" wt="$HERD_ROOT/app-worktrees/offline"
+  git init -qb main "$seed"
+  git -C "$seed" commit -qm init --allow-empty
+  git clone -q --bare "$seed" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" worktree add -q --detach "$wt" main
+  cd "$wt"
+  run_grove fetch --json
+  [ "$status" -eq 0 ]
+}
+
+@test "code accepts a configured editor with arguments and preserves the worktree path" {
+  local seed="$TEST_TEMP_DIR/editor-seed" wt="$HERD_ROOT/space dir"
+  git init -qb main "$seed"
+  git -C "$seed" commit -qm init --allow-empty
+  git clone -q --bare "$seed" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" worktree add -q "$wt" main
+  cat > "$TEST_TEMP_DIR/editor" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$@" > "$TEST_TEMP_DIR/editor-args"
+STUB
+  chmod +x "$TEST_TEMP_DIR/editor"
+  printf 'DEFAULT_EDITOR="%s -n"\n' "$TEST_TEMP_DIR/editor" > "$GROVE_CONFIG"
+  run_grove code app main
+  [ "$status" -eq 0 ]
+  [ "$(head -1 "$TEST_TEMP_DIR/editor-args")" = -n ]
+  [ "$(tail -1 "$TEST_TEMP_DIR/editor-args")" = "$(cd "$wt" && pwd -P)" ]
 }

@@ -96,7 +96,7 @@ _read_config_pairs() {
   local handler="$2"
   [[ -f "$file" ]] || return 0
 
-  local key value quote char parsed escaped
+  local key value quote char parsed
   while IFS='=' read -r key value || [[ -n "$key" ]]; do
     # Skip lines with null bytes (potential injection attempt)
     [[ "$key" == *$'\0'* || "$value" == *$'\0'* ]] && continue
@@ -118,30 +118,28 @@ _read_config_pairs() {
         quote="${value:0:1}"
         value="${value:1}"
         parsed=""
-        escaped=false
         # ponytail: config values are short; use an indexed parser if long
         # quoted values ever become supported input.
         while [[ -n "$value" ]]; do
           char="${value:0:1}"
           value="${value:1}"
-          if [[ "$char" == "$quote" && "$escaped" != "true" ]]; then
+          if [[ "$char" == "$quote" ]]; then
             break
           fi
-          parsed+="$char"
-          if [[ "$char" == \\ && "$escaped" != "true" ]]; then
-            escaped=true
-          else
-            escaped=false
+          if [[ "$char" == \\ && ( "${value:0:1}" == "$quote" || "${value:0:1}" == \\ ) ]]; then
+            char="${value:0:1}"
+            value="${value:1}"
           fi
+          parsed+="$char"
         done
         value="$parsed"
         ;;
       *)
         # Strip only whitespace-prefixed comments; pass#word remains literal.
         [[ "$value" == *[[:space:]]#* ]] && value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
         ;;
     esac
-    value="${value%"${value##*[![:space:]]}"}"
 
     # Expand $HOME and a leading ~ for path-typed keys only, so path values like
     # HERD_ROOT=$HOME/Herd or ~/Herd work (the parser does not source the file, so
@@ -164,7 +162,7 @@ load_config() {
   _apply_global_config() {
     local key="$1" value="$2"
     case "$key" in
-      HERD_ROOT) HERD_ROOT="$value" ;;
+      HERD_ROOT) [[ -n "${_GROVE_ENV_HERD_ROOT:-}" ]] || HERD_ROOT="$value" ;;
       HERD_CONFIG) HERD_CONFIG="$value" ;;
       DEFAULT_BASE) DEFAULT_BASE="$value" ;;
       DEFAULT_EDITOR) DEFAULT_EDITOR="$value" ;;
@@ -329,11 +327,15 @@ dim()  { [[ "$QUIET" == true ]] || print -r -- "${C_DIM}$*${C_RESET}" >&2; }
 
 # Output structured error JSON and exit
 # Usage: die_json "ERROR_CODE" "Human readable message" [exit_code]
-# Error codes: INVALID_INPUT, INVALID_BRANCH, INVALID_REPO (exit 2)
-#              REPO_NOT_FOUND, BRANCH_NOT_FOUND, WORKTREE_NOT_FOUND (exit 3)
-#              GIT_ERROR, WORKTREE_EXISTS, PROTECTED_BRANCH (exit 4)
-#              DB_ERROR, HOOK_FAILED, IO_ERROR (exit 5)
+# Error codes: ERROR (exit 1) - generic, from die() in --json mode
+#              INVALID_INPUT, INVALID_BRANCH, INVALID_REPO (exit 2)
+#              REPO_NOT_FOUND, BRANCH_NOT_FOUND, WORKTREE_NOT_FOUND, REPO_EXISTS (exit 3)
+#              GIT_ERROR, WORKTREE_EXISTS, PROTECTED_BRANCH, SITE_IN_USE, DATABASE_IN_USE (exit 4)
+#              HOOK_FAILED, IO_ERROR, COMMAND_FAILED, DATABASE_UNKNOWN, DATABASE_UNSAFE (exit 5)
 #              REMOVAL_BLOCKED (exit 6) - the removal gate found unsaved work or a live session
+#              WORKTREE_LOCKED (exit 6) - the worktree is locked (grove lock); unlock it first
+#              WORKTREE_IN_USE (exit 6) - the primary checkout, or the worktree the live site uses
+#              (grove fetch exits 1 with GIT_ERROR when the fetch fails)
 die_json() {
   local code="$1"
   local message="$2"
@@ -401,6 +403,9 @@ notify() {
 # Restart Herd service with nginx reload
 # Uses AppleScript to gracefully restart Herd with delays for stability
 restart_herd_service() {
+  # Automated callers may prepare a worktree without disrupting running sites.
+  [[ "${GROVE_SKIP_HERD:-}" == "true" ]] && return 0
+
   # Only run if herd is installed
   command -v herd >/dev/null 2>&1 || return 0
 

@@ -59,13 +59,17 @@ to_json_bool() {
 validate_name() { return 0; }
 ensure_bare_repo() { return 0; }
 load_repo_config() { return 0; }
+worktree_database_is_private() { return 0; }
 restart_herd_service() { return 0; }
 worktree_url() { url_for "$1" "$2"; }
 run_hooks() { return 0; }
 cleanup_herd_site() { return 0; }
+grove_herd_site() { return 0; }
+
 count_lines() { print -r -- 1; }
 STUB
   cat "$GROVE_ROOT/lib/11-resilience.sh" >> "$LIFE_FNS"
+  cat "$GROVE_ROOT/lib/03-paths.sh" >> "$LIFE_FNS"
   # The REAL gate module rather than a stub, so these removals run the gate as
   # grove does; the test helper points it at a hermetic `wt-removal-check`.
   cat "$GROVE_ROOT/lib/13-removal-gate.sh" >> "$LIFE_FNS"
@@ -163,6 +167,72 @@ make_bare_with_worktree() {
 # #32 — cmd_rm JSON: branch_deleted reflects the REAL outcome
 # ============================================================================
 
+@test "cmd_move: an env replacement failure rolls back instead of reporting success" {
+  local git_dir="$TEST_TEMP_DIR/app.git" wt_path="$TEST_TEMP_DIR/old"
+  make_bare_with_worktree "$git_dir" "$wt_path" "feature/env"
+  printf 'APP_URL=old\nPRIVATE=dummy\n' > "$wt_path/.env"
+
+  run_zsh "
+    git_dir_for() { print -r -- '$git_dir'; }
+    resolve_worktree_path() { print -r -- '$wt_path'; }
+    url_for() { print -r -- https://old.test; }
+    db_name_for() { print -r -- app__env; }
+    set_worktree_database() { return 0; }
+    herd() { return 1; }
+    cleanup_herd_site() { touch '$TEST_TEMP_DIR/site-retired'; }
+    mv() { return 1; }
+    FORCE=true
+    cmd_move app feature/env new
+  "
+
+  [ "$status" -eq 5 ]
+  [ ! -e "$TEST_TEMP_DIR/site-retired" ]
+  [[ "$output" == *"IO_ERROR"* ]]
+  [[ "$output" != *"moved successfully"* ]]
+  [ -d "$wt_path" ]
+  [ ! -d "$TEST_TEMP_DIR/new" ]
+  grep -q '^APP_URL=old$' "$wt_path/.env"
+}
+
+@test "cmd_move: a failure after the APP_URL rewrite puts the old APP_URL back" {
+  local git_dir="$TEST_TEMP_DIR/app.git" wt_path="$TEST_TEMP_DIR/old"
+  make_bare_with_worktree "$git_dir" "$wt_path" "feature/env"
+  # Quoted: the undo must restore the line as written, not the resolved URL.
+  printf 'APP_URL="https://old.test"\nPRIVATE=dummy\n' > "$wt_path/.env"
+
+  run_zsh "
+    git_dir_for() { print -r -- '$git_dir'; }
+    resolve_worktree_path() { print -r -- '$wt_path'; }
+    db_name_for() { print -r -- app__env; }
+    set_worktree_database() { return 0; }
+    herd() { return 1; }
+    url_for() { print -r -- https://old.test; }
+    cleanup_herd_site() { error_exit IO_ERROR 'herd step failed' 5; }
+    FORCE=true
+    cmd_move app feature/env new
+  "
+
+  [ "$status" -ne 0 ]
+  [ -d "$wt_path" ]
+  [ ! -d "$TEST_TEMP_DIR/new" ]
+  grep -q '^APP_URL="https://old.test"$' "$wt_path/.env"
+}
+
+@test "cmd_restructure: a failed migration produces a failing command status" {
+  local git_dir="$TEST_TEMP_DIR/app.git" wt_path="$TEST_TEMP_DIR/app--feature-env"
+  make_bare_with_worktree "$git_dir" "$wt_path" feature/env
+
+  run_zsh "
+    git_dir_for() { print -r -- '$git_dir'; }
+    confirm() { return 0; }
+    _restructure_migrate_one() { return 1; }
+    cmd_restructure app
+  "
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"failed"* ]]
+}
+
 @test "cmd_rm --json: branch_deleted is true when the branch is actually deleted" {
   local git_dir="$TEST_TEMP_DIR/app.git"
   local wt_path="$TEST_TEMP_DIR/Herd/app-worktrees/feature-login"
@@ -227,9 +297,9 @@ make_bare_with_worktree() {
   [[ "$output" == *'"branch_deleted": false'* ]]
 }
 
-# A worktree locked by another tool (e.g. Supacode) refuses a single --force.
-# With -f, cmd_rm must unlock and retry rather than abort.
-@test "cmd_rm: -f unlocks and removes a locked worktree" {
+# A lock (grove lock, git worktree lock, or another tool such as Supacode) means
+# "do not remove this". -f must not quietly unlock it; `grove unlock` comes first.
+@test "cmd_rm: -f refuses a locked worktree and leaves it locked" {
   local git_dir="$TEST_TEMP_DIR/app4.git"
   local wt_path="$TEST_TEMP_DIR/Herd/app4-worktrees/feature-locked"
   make_bare_with_worktree "$git_dir" "$wt_path" "feature/locked"
@@ -250,6 +320,30 @@ make_bare_with_worktree() {
     FORCE=true DELETE_BRANCH=false DROP_DB=false
     cmd_rm 'app4' 'feature/locked'
   "
+  [ "$status" -eq 6 ]
+  [[ "$output" == *WORKTREE_LOCKED* ]]
+  [ -d "$wt_path" ]
+  git --git-dir="$git_dir" worktree list --porcelain | grep -q '^locked'
+}
+
+@test "restructure refuses to move a worktree selected by the live site" {
+  local wt="$HERD_ROOT/app--feature"
+  mkdir -p "$wt" "$HERD_ROOT/app-worktrees"
+  ln -s "$wt" "$HERD_ROOT/app-current"
+  run_zsh "site_name_for() { print feature; }; git() { print 'unexpected git move'; return 99; }; _restructure_migrate_one unused app '$HERD_ROOT/app-worktrees' '$wt' feature"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *app-current* && "$output" != *"unexpected git move"* ]]
+}
+
+@test "rolling back a new worktree keeps the index of an offline sibling" {
+  local bare="$TEST_TEMP_DIR/repo.git" wt="$TEST_TEMP_DIR/new"
+  make_bare_with_worktree "$bare" "$wt" "feature/new"
+  git --git-dir="$bare" worktree add -q --detach "$TEST_TEMP_DIR/offline" HEAD
+  local admin
+  admin=$(git -C "$TEST_TEMP_DIR/offline" rev-parse --absolute-git-dir)
+  mv "$TEST_TEMP_DIR/offline" "$TEST_TEMP_DIR/off-disk"
+  run_zsh "_undo_worktree_add '$bare' '$wt'"
   [ "$status" -eq 0 ]
-  [ ! -d "$wt_path" ]
+  [ -f "$admin/index" ]
+  [ ! -e "$wt" ]
 }

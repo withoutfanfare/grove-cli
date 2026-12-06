@@ -14,6 +14,12 @@
 #   $5 - repository name
 _display_worktree() {
   local idx="$1" wt_path="$2" branch="$3" head="$4" repo="$5"
+  local base; base="$(worktree_base_for "$wt_path")"
+  local observed_head='' observed_base=''
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    observed_head="$(git -C "$wt_path" rev-parse --verify HEAD 2>/dev/null)" || observed_head=''
+    observed_base="$(git -C "$wt_path" rev-parse --verify "$base^{commit}" 2>/dev/null)" || observed_base=''
+  fi
   local folder="${wt_path:t}"
   # Detached worktrees arrive with the "(detached)" sentinel as their branch.
   # Normalise to an empty branch + a HEAD ref so downstream branch logic skips
@@ -54,12 +60,19 @@ _display_worktree() {
   else
     # Fallback to direct git calls
     sha="$(git -C "$wt_path" rev-parse --short HEAD 2>/dev/null || true)"
-    local st="$(git -C "$wt_path" status --porcelain 2>/dev/null || true)"
+    local st status_unknown=false
+    if ! st="$(git_status_bounded "$wt_path" --porcelain 2>/dev/null)" && [[ -e "$wt_path/.git" ]]; then status_unknown=true; fi
     state_icon="●"
     state_color="$C_GREEN"
     state_text="clean"
 
-    if [[ -n "$st" ]]; then
+    if [[ "$status_unknown" == true ]]; then
+      # An unread worktree must never pass as clean; JSON's dirty is a plain boolean.
+      state_icon="?"
+      state_color="$C_YELLOW"
+      state_text="status unknown"
+      dirty=true
+    elif [[ -n "$st" ]]; then
       local changes="$(count_lines "$st")"
       state_icon="◐"
       state_color="$C_YELLOW"
@@ -84,6 +97,13 @@ _display_worktree() {
     fi
   fi
 
+  # Git's worktree lock (`grove lock`): removal is refused until it is unlocked.
+  local locked=false lock_reason=""
+  if worktree_lock_reason "$(git_dir_for "$repo")" "$wt_path"; then
+    locked=true
+    lock_reason="$REPLY"
+  fi
+
   # Calculate health score
   local health_result; health_result="$(calculate_health_score "$wt_path")"
   local health_grade="${health_result%%|*}"
@@ -104,15 +124,26 @@ _display_worktree() {
     last_accessed="$(get_last_accessed_iso "$wt_path")"
 
     # Derive merge status from health issues (avoids duplicate is_branch_merged
-    # call). Unknown (base ref unresolved) stays false: the contract is boolean.
+    # call). Unknown comparisons remain JSON null.
     if [[ ",$health_issues," != *",unmerged,"* && ",$health_issues," != *",merge-unknown,"* ]]; then
       merged=true
     fi
 
-    # Check if branch is stale (configurable commits behind base)
-    if [[ "$(is_branch_stale "$wt_path" "$DEFAULT_BASE" "${GROVE_STALE_THRESHOLD:-50}")" == "true" ]]; then
-      stale=true
+    [[ ",$health_issues," == *",merge-unknown,"* ]] && merged=null
+    stale="$(is_branch_stale "$wt_path" "$base" "${GROVE_STALE_THRESHOLD:-50}")"
+    local behind_base; behind_base="$(get_commits_behind "$wt_path" "$base")"
+    [[ "$behind_base" == "$GROVE_UNKNOWN" ]] && behind_base=null
+    local base_sha head_sha checked_at
+    base_sha="$(git -C "$wt_path" rev-parse --verify "$base^{commit}" 2>/dev/null)" || base_sha=''
+    head_sha="$(git -C "$wt_path" rev-parse --verify HEAD 2>/dev/null)" || head_sha=''
+    if [[ -z "$head_sha" || -z "$base_sha" || "$head_sha" != "$observed_head" || "$base_sha" != "$observed_base" ]]; then
+      merged=null stale=null behind_base=null
+      health_grade='?' health_score=0
     fi
+    checked_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    json_escape "$base"; local je_base="$REPLY"
+    local comparison="\"base_ref\":\"$je_base\",\"base_sha\":\"$base_sha\",\"head_sha\":\"$head_sha\",\"behind_base\":$behind_base,\"behind_threshold\":${GROVE_STALE_THRESHOLD:-50},\"checked_at\":\"$checked_at\""
+
 
     # Build JSON with new fields
     json_escape "$wt_path"; local _je_path="$REPLY"
@@ -133,6 +164,8 @@ _display_worktree() {
     json_item+="\"ahead\": $ahead_json, "
     json_item+="\"behind\": $behind_json, "
     json_item+="\"mismatch\": $mismatch, "
+    json_escape "$lock_reason"
+    json_item+="\"locked\": $locked, \"lock_reason\": \"$REPLY\", "
     json_item+="\"health_grade\": \"$health_grade\", "
     json_item+="\"health_score\": $health_score, "
     # New fields for Phase 2/3
@@ -142,7 +175,7 @@ _display_worktree() {
       json_item+="\"lastAccessed\": null, "
     fi
     json_item+="\"merged\": $merged, "
-    json_item+="\"stale\": $stale"
+    json_item+="\"stale\": $stale, $comparison"
     json_item+="}"
 
     REPLY="$json_item"
@@ -165,9 +198,10 @@ _display_worktree() {
     fi
     print -r -- "    ${C_DIM}url${C_RESET}     ${C_BLUE}$url${C_RESET}"
     print -r -- "    ${C_DIM}cd${C_RESET}      ${C_DIM}cd ${(q)wt_path}${C_RESET}"
+    [[ "$locked" == true ]] && print -r -- "    ${C_DIM}locked${C_RESET}  ${C_YELLOW}yes${C_RESET}${lock_reason:+ ${C_DIM}($lock_reason)${C_RESET}}"
     if [[ "$mismatch" == true ]]; then
       print -r -- "    ${C_RED}MISMATCH${C_RESET} Directory name doesn't match branch!"
-      print -r -- "      ${C_DIM}Expected:${C_RESET} ${repo}--${expected_slug}"
+      print -r -- "      ${C_DIM}Expected:${C_RESET} ${expected_slug}"
     fi
     print -r -- ""
     REPLY=""
@@ -212,7 +246,7 @@ cmd_ls() {
     local wt_entry="$1" idx="$2"
     # _display_worktree normalises the "(detached)" sentinel itself; head is
     # resolved there when needed, so we pass an empty head.
-    _display_worktree "$idx" "${wt_entry%%|*}" "${wt_entry##*|}" "" "$repo"
+    _display_worktree "$idx" "${wt_entry%%$'\0'*}" "${wt_entry#*$'\0'}" "" "$repo"
   }
 
   local -a _ls_rows=()
@@ -242,9 +276,11 @@ cmd_ls() {
 #   $5 - inactive days threshold
 _display_status_row() {
   local p="$1" b="$2" repo="$3" stale_threshold="$4" inactive_days="$5"
+  local base; base="$(worktree_base_for "$p")"
 
   local sha st state_icon state_color changes counts ahead behind
   local age age_days merged_icon sync_display is_stale is_inactive
+  local status_unknown=false
 
   state_icon="●"
   state_color="$C_GREEN"
@@ -267,7 +303,11 @@ _display_status_row() {
   else
     # Fallback to direct git calls
     sha="$(git -C "$p" rev-parse --short HEAD 2>/dev/null)" || sha="?"
-    st="$(git -C "$p" status --porcelain 2>/dev/null)" || st=""
+    if ! st="$(git_status_bounded "$p" --porcelain 2>/dev/null)" && [[ -e "$p/.git" ]]; then
+      status_unknown=true
+      state_icon="?"
+      state_color="$C_YELLOW"
+    fi
 
     if [[ -n "$st" ]]; then
       changes="$(count_lines "$st")"
@@ -295,7 +335,8 @@ _display_status_row() {
   # measure it), not behind the upstream shown in the sync column — a pushed
   # branch is usually level with its upstream however far behind base it is.
   # Never feed the unknown sentinel ("?") into arithmetic.
-  local base_behind; base_behind="$(get_commits_behind "$p" "$DEFAULT_BASE")"
+  local base_behind; base_behind="$(get_commits_behind "$p" "$base")"
+  [[ "$base_behind" == "$GROVE_UNKNOWN" ]] && is_stale=null
   if [[ "$base_behind" != "$GROVE_UNKNOWN" ]] && (( base_behind > stale_threshold )); then
     is_stale=true
     sync_display="${C_RED}↑$ahead ↓$behind${C_RESET}"
@@ -312,12 +353,13 @@ _display_status_row() {
 
   # Check if merged (cache result for reuse in JSON output)
   local merged=false merged_rc=0
-  is_branch_merged "$p" "$DEFAULT_BASE" || merged_rc=$?
+  is_branch_merged "$p" "$base" || merged_rc=$?
   if (( merged_rc == 0 )); then
     merged=true
     merged_icon="${C_DIM}✓${C_RESET}"
   elif (( merged_rc == 2 )); then
-    # Unknown (base ref unresolved): JSON stays boolean false, text shows "?".
+    # A failed comparison stays unknown in JSON as well as in text.
+    merged=null
     merged_icon="${C_DIM}?${C_RESET}"
   else
     merged_icon="${C_DIM}-${C_RESET}"
@@ -336,6 +378,7 @@ _display_status_row() {
   if [[ "$JSON_OUTPUT" == true ]]; then
     local dirty=false
     (( ${changes:-0} > 0 )) && dirty=true
+    [[ "$status_unknown" == true ]] && dirty=true
     # Map the unknown sentinel ("?") to JSON null; a bare ? is invalid JSON.
     local ahead_json="$ahead" behind_json="$behind"
     [[ "$ahead_json" == "$GROVE_UNKNOWN" ]] && ahead_json="null"
@@ -403,8 +446,8 @@ cmd_status() {
 
   local wt_entry
   for wt_entry in "${status_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
     _display_status_row "$wt_path" "$branch" "$repo" "$stale_threshold" "$inactive_days"
     [[ -n "$REPLY" ]] && json_items+=("$REPLY")
     [[ -n "$REPLY2" ]] && mismatches+=("$REPLY2")
@@ -427,7 +470,7 @@ cmd_status() {
       local expected_slug="${rest#*|}"
       print -r -- "  ${C_YELLOW}$dir${C_RESET}"
       print -r -- "    ${C_DIM}Current branch:${C_RESET}  ${C_MAGENTA}$actual_branch${C_RESET}"
-      print -r -- "    ${C_DIM}Expected dir:${C_RESET}    ${repo}--${expected_slug}"
+      print -r -- "    ${C_DIM}Expected dir:${C_RESET}    ${expected_slug}"
       print -r -- "    ${C_DIM}Fix:${C_RESET} Checkout correct branch or recreate worktree"
     done
   fi
@@ -452,16 +495,13 @@ cmd_repos() {
   fi
 
   # Declare loop variables outside loops to avoid zsh re-declaration output
-  local git_dir wt_list wt_count _je_repo
+  local wt_list wt_count _je_repo
 
   if [[ "$JSON_OUTPUT" == true ]]; then
     local json_items=()
     while IFS= read -r repo; do
-      git_dir="$(git_dir_for "$repo")"
-      wt_list="$(git --git-dir="$git_dir" worktree list 2>/dev/null)"
+      wt_list="$(list_worktree_branches "$repo")"
       wt_count="$(count_lines "$wt_list")"
-      wt_count=$((wt_count - 1))  # Subtract bare repo entry
-      (( wt_count < 0 )) && wt_count=0
       json_escape "$repo"; _je_repo="$REPLY"
       json_items+=("{\"name\": \"$_je_repo\", \"worktrees\": $wt_count}")
     done <<< "$repos"
@@ -471,11 +511,8 @@ cmd_repos() {
     print -r -- "${C_BOLD}Repositories in ${C_CYAN}$HERD_ROOT${C_RESET}"
     print -r -- ""
     while IFS= read -r repo; do
-      git_dir="$(git_dir_for "$repo")"
-      wt_list="$(git --git-dir="$git_dir" worktree list 2>/dev/null)"
+      wt_list="$(list_worktree_branches "$repo")"
       wt_count="$(count_lines "$wt_list")"
-      wt_count=$((wt_count - 1))  # Subtract bare repo entry
-      (( wt_count < 0 )) && wt_count=0
       print -r -- "  ${C_GREEN}$repo${C_RESET} ${C_DIM}($wt_count worktrees)${C_RESET}"
     done <<< "$repos"
     print -r -- ""
@@ -522,8 +559,8 @@ cmd_branches() {
 
   local current_path="" current_branch="" wt_entry
   for wt_entry in "${br_worktrees[@]}"; do
-    current_path="${wt_entry%%|*}"
-    current_branch="${wt_entry##*|}"
+    current_path="${wt_entry%%$'\0'*}"
+    current_branch="${wt_entry#*$'\0'}"
     # Detached worktrees claim no branch — skip the "(detached)" sentinel so it
     # never shadows a real branch in the listing below.
     [[ "$current_branch" == "$GROVE_DETACHED_BRANCH" ]] && continue
@@ -537,7 +574,11 @@ cmd_branches() {
   local branches=()
 
   # Build associative array for local branches (for O(1) lookup when processing remotes)
-  typeset -A local_branches_map
+  typeset -A local_branches_map upstream_gone existing_refs
+  local ref upstream
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] && existing_refs[$ref]=1
+  done < <(git --git-dir="$git_dir" for-each-ref --format='%(refname)' refs/heads refs/remotes)
 
   # Declare loop variables outside loops to avoid zsh re-declaration output
   local has_worktree wt_path_for_branch sha last_commit ref_line branch
@@ -558,6 +599,12 @@ cmd_branches() {
     sha=""
     last_commit=""
 
+    upstream="${ref_line##*$'\t'}"
+    ref_line="${ref_line%$'\t'*}"
+    if [[ -n "$upstream" && -z "${existing_refs[$upstream]:-}" ]]; then
+      upstream_gone[$branch]=true
+    fi
+
     # Record this as a local branch for later lookup
     local_branches_map[$branch]=1
 
@@ -571,8 +618,8 @@ cmd_branches() {
     last_commit="${ref_line##*$'\t'}"
     [[ "$last_commit" =~ ^[0-9]+$ ]] || last_commit=""
 
-    branches+=("local|$branch|$has_worktree|$wt_path_for_branch|$sha|$last_commit")
-  done < <(git --git-dir="$git_dir" for-each-ref --format="$ref_format" refs/heads 2>/dev/null)
+    branches+=("local"$'\0'"$branch"$'\0'"$has_worktree"$'\0'"$wt_path_for_branch"$'\0'"$sha"$'\0'"$last_commit")
+  done < <(git --git-dir="$git_dir" for-each-ref --format="${ref_format}%09%(upstream)" refs/heads 2>/dev/null)
 
   # Remote branches (that don't have local tracking)
   while IFS= read -r ref_line; do
@@ -601,7 +648,7 @@ cmd_branches() {
     last_commit="${ref_line##*$'\t'}"
     [[ "$last_commit" =~ ^[0-9]+$ ]] || last_commit=""
 
-    branches+=("remote|$branch|$has_worktree|$wt_path_for_branch|$sha|$last_commit")
+    branches+=("remote"$'\0'"$branch"$'\0'"$has_worktree"$'\0'"$wt_path_for_branch"$'\0'"$sha"$'\0'"$last_commit")
   done < <(git --git-dir="$git_dir" for-each-ref --format="$ref_format" refs/remotes/origin 2>/dev/null)
 
   # JSON output
@@ -614,16 +661,16 @@ cmd_branches() {
     # Declare loop variables outside to avoid zsh re-declaration output
     local first=true type rest name has_wt wt_path _je_name _je_wt _je_sha
     for entry in "${branches[@]}"; do
-      type="${entry%%|*}"
-      rest="${entry#*|}"
-      name="${rest%%|*}"
-      rest="${rest#*|}"
-      has_wt="${rest%%|*}"
-      rest="${rest#*|}"
-      wt_path="${rest%%|*}"
-      rest="${rest#*|}"
-      sha="${rest%%|*}"
-      last_commit="${rest#*|}"
+      type="${entry%%$'\0'*}"
+      rest="${entry#*$'\0'}"
+      name="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      has_wt="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      wt_path="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      sha="${rest%%$'\0'*}"
+      last_commit="${rest#*$'\0'}"
 
       [[ "$first" == true ]] || json+=", "
       json_escape "$name"; _je_name="$REPLY"
@@ -631,6 +678,7 @@ cmd_branches() {
       json+="\"name\": \"$_je_name\", "
       json+="\"type\": \"$type\", "
       json+="\"has_worktree\": $has_wt, "
+      json+="\"upstream_gone\": ${upstream_gone[$name]:-false}, "
       if [[ "$has_wt" == true ]]; then
         json_escape "$wt_path"; _je_wt="$REPLY"
         json+="\"worktree_path\": \"$_je_wt\", "
@@ -657,15 +705,15 @@ cmd_branches() {
   print -r -- "  ${C_DIM}$(printf '%.0s─' {1..70})${C_RESET}"
 
   for entry in "${branches[@]}"; do
-    local type="${entry%%|*}"
-    local rest="${entry#*|}"
-    local name="${rest%%|*}"
-    rest="${rest#*|}"
-    local has_wt="${rest%%|*}"
-    rest="${rest#*|}"
-    local wt_path="${rest%%|*}"
-    rest="${rest#*|}"
-    local sha="${rest%%|*}"
+    local type="${entry%%$'\0'*}"
+    local rest="${entry#*$'\0'}"
+    local name="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local has_wt="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local wt_path="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local sha="${rest%%$'\0'*}"
 
     local name_display="${name:0:38}"
     local type_display="$type"
@@ -737,8 +785,8 @@ cmd_report() {
   local status_st status_count status_icon ahead behind upstream last_commit wt_entry
 
   for wt_entry in "${report_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
 
     total=$((total + 1))
 
@@ -828,13 +876,14 @@ cmd_report() {
 #   e.g. "B|82|behind:12,changes:3"
 calculate_health_score() {
   local wt_path="$1"
-  local score=100
+  local base; base="$(worktree_base_for "$wt_path")"
+  local score=100 known=true
   local issues=()
 
   # Check commits behind the base (max -30 points). "?" (base unresolved)
   # scores nothing rather than reaching arithmetic.
-  local behind; behind="$(get_commits_behind "$wt_path" "$DEFAULT_BASE")"
-  [[ "$behind" =~ ^[0-9]+$ ]] || behind=0
+  local behind; behind="$(get_commits_behind "$wt_path" "$base")"
+  if [[ ! "$behind" =~ ^[0-9]+$ ]]; then known=false; issues+=(behind-unknown); behind=0; fi
   if (( behind > 50 )); then
     score=$((score - 30))
     issues+=("behind:$behind")
@@ -853,7 +902,7 @@ calculate_health_score() {
     changes="$REPLY"
     get_cached_status "$wt_path" untracked >/dev/null; untracked="$REPLY"
   else
-    st="$(git -C "$wt_path" status --porcelain 2>/dev/null)" || st=""
+    st="$(git_status_bounded "$wt_path" --porcelain 2>/dev/null)" || { st=""; known=false; issues+=(status-unknown); }
     if [[ -n "$st" ]]; then
       changes="$(count_lines "$st")"
       untracked="$(count_matching "$st" '\?\?*')"
@@ -888,12 +937,13 @@ calculate_health_score() {
   # Check merge status (max -10 points). Return 2 means the base ref does not
   # resolve, so merge status is unknown: flag it without the unmerged penalty.
   local merged_rc=0
-  is_branch_merged "$wt_path" "$DEFAULT_BASE" || merged_rc=$?
+  is_branch_merged "$wt_path" "$base" || merged_rc=$?
   if (( merged_rc == 1 )); then
     score=$((score - 10))
     issues+=("unmerged")
   elif (( merged_rc == 2 )); then
     issues+=("merge-unknown")
+    known=false
   fi
 
   # Check untracked files (max -5 points)
@@ -909,6 +959,7 @@ calculate_health_score() {
   # Calculate grade
   score_to_grade "$score"
   local grade="$REPLY"
+  if [[ "$known" != true ]]; then grade="?"; score=0; fi
 
   print -r -- "$grade|$score|${(j:,:)issues}"
 }
@@ -983,8 +1034,8 @@ cmd_health() {
   collect_worktree_statuses "$git_dir"
 
   local wt_path="" branch=""
-  local total_score=0 wt_count=0
-  local healthy_count=0 warning_count=0 critical_count=0
+  local total_score=0 wt_count=0 scored_count=0
+  local healthy_count=0 warning_count=0 critical_count=0 unknown_count=0
 
   # Collect worktree health data
   local worktree_health=()
@@ -993,8 +1044,8 @@ cmd_health() {
   local result grade rest score issues severity issue wt_entry
 
   for wt_entry in "${health_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
     [[ -d "$wt_path" ]] || continue
 
     result="$(calculate_health_score "$wt_path")"
@@ -1003,11 +1054,18 @@ cmd_health() {
     score="${rest%%|*}"
     issues="${rest#*|}"
 
-    total_score=$((total_score + score))
     wt_count=$((wt_count + 1))
+    # An unknown comparison has no real score to average.
+    if [[ "$grade" != "?" ]]; then
+      total_score=$((total_score + score))
+      scored_count=$((scored_count + 1))
+    fi
 
     # Categorise health
-    if (( score >= 80 )); then
+    if [[ "$grade" == "?" ]]; then
+      unknown_count=$((unknown_count + 1))
+      warning_count=$((warning_count + 1))
+    elif (( score >= 80 )); then
       healthy_count=$((healthy_count + 1))
     elif (( score >= 60 )); then
       warning_count=$((warning_count + 1))
@@ -1015,25 +1073,26 @@ cmd_health() {
       critical_count=$((critical_count + 1))
     fi
 
-    worktree_health+=("$branch|$grade|$score|$issues")
+    worktree_health+=("$wt_path"$'\0'"$branch"$'\0'"$grade"$'\0'"$score"$'\0'"$issues")
 
     # Collect issues for JSON output
     if [[ -n "$issues" && "$issues" != "" ]]; then
       severity="warning"
-      (( score < 60 )) && severity="critical"
+      [[ "$grade" != "?" ]] && (( score < 60 )) && severity="critical"
       # zsh does not word-split unquoted parameters; split explicitly on commas
       for issue in ${(s:,:)issues}; do
-        all_issues+=("$severity|$branch|$issue")
+        all_issues+=("$wt_path"$'\0'"$severity"$'\0'"$branch"$'\0'"$issue")
       done
     fi
   done
 
   # Calculate overall grade
   local avg_score=0 avg_grade="?"
-  if (( wt_count > 0 )); then
-    avg_score=$((total_score / wt_count))
+  if (( scored_count > 0 )); then
+    avg_score=$((total_score / scored_count))
     score_to_grade "$avg_score"
     avg_grade="$REPLY"
+    (( unknown_count == 0 )) || avg_grade="?"
   fi
 
   # JSON output
@@ -1043,6 +1102,9 @@ cmd_health() {
     json+="\"repo\": \"$_je_repo\", "
     json+="\"overall_grade\": \"$avg_grade\", "
     json+="\"overall_score\": $avg_score, "
+    local score_json="$avg_score"
+    [[ "$avg_grade" == "?" ]] && score_json=null
+    json+="\"score\": $score_json, "
     json+="\"worktree_count\": $wt_count, "
 
     # Summary counts
@@ -1056,15 +1118,18 @@ cmd_health() {
     json+="\"issues\": ["
     local first_issue=true
     for issue_entry in "${all_issues[@]}"; do
-      local severity="${issue_entry%%|*}"
-      local rest="${issue_entry#*|}"
-      local wt_branch="${rest%%|*}"
-      local message="${rest#*|}"
+      local issue_path="${issue_entry%%$'\0'*}"
+      issue_entry="${issue_entry#*$'\0'}"
+      local severity="${issue_entry%%$'\0'*}"
+      local rest="${issue_entry#*$'\0'}"
+      local wt_branch="${rest%%$'\0'*}"
+      local message="${rest#*$'\0'}"
 
       [[ "$first_issue" == true ]] || json+=", "
       json_escape "$wt_branch"; local _je_wt="$REPLY"
       json_escape "$message"; local _je_msg="$REPLY"
-      json+="{\"severity\": \"$severity\", \"worktree\": \"$_je_wt\", \"message\": \"$_je_msg\"}"
+      json_escape "$issue_path"; local issue_path_json="$REPLY"
+      json+="{\"path\": \"$issue_path_json\", \"severity\": \"$severity\", \"worktree\": \"$_je_wt\", \"message\": \"$_je_msg\"}"
       first_issue=false
     done
     json+="], "
@@ -1073,16 +1138,19 @@ cmd_health() {
     json+="\"worktrees\": ["
     local first_wt=true
     for wt_entry in "${worktree_health[@]}"; do
-      local wt_branch="${wt_entry%%|*}"
-      local rest="${wt_entry#*|}"
-      local wt_grade="${rest%%|*}"
-      rest="${rest#*|}"
-      local wt_score="${rest%%|*}"
-      local wt_issues="${rest#*|}"
+      local health_path="${wt_entry%%$'\0'*}"
+      wt_entry="${wt_entry#*$'\0'}"
+      local wt_branch="${wt_entry%%$'\0'*}"
+      local rest="${wt_entry#*$'\0'}"
+      local wt_grade="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      local wt_score="${rest%%$'\0'*}"
+      local wt_issues="${rest#*$'\0'}"
 
       [[ "$first_wt" == true ]] || json+=", "
       json_escape "$wt_branch"; local _je_wt2="$REPLY"
-      json+="{\"branch\": \"$_je_wt2\", \"grade\": \"$wt_grade\", \"score\": $wt_score, \"issues\": ["
+      json_escape "$health_path"; local health_path_json="$REPLY"
+      json+="{\"path\": \"$health_path_json\", \"branch\": \"$_je_wt2\", \"grade\": \"$wt_grade\", \"score\": $wt_score, \"issues\": ["
 
       # Convert issues to array
       local first_wt_issue=true
@@ -1116,12 +1184,14 @@ cmd_health() {
   print -r -- "  ${C_DIM}$(printf '%.0s─' {1..70})${C_RESET}"
 
   for wt_entry in "${worktree_health[@]}"; do
-    local wt_branch="${wt_entry%%|*}"
-    local rest="${wt_entry#*|}"
-    local wt_grade="${rest%%|*}"
-    rest="${rest#*|}"
-    local wt_score="${rest%%|*}"
-    local wt_issues="${rest#*|}"
+    local health_path="${wt_entry%%$'\0'*}"
+    wt_entry="${wt_entry#*$'\0'}"
+    local wt_branch="${wt_entry%%$'\0'*}"
+    local rest="${wt_entry#*$'\0'}"
+    local wt_grade="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local wt_score="${rest%%$'\0'*}"
+    local wt_issues="${rest#*$'\0'}"
 
     format_grade "$wt_grade"
     local grade_colored="$REPLY"
@@ -1135,7 +1205,11 @@ cmd_health() {
   if (( wt_count > 0 )); then
     format_grade "$avg_grade"
     print -r -- ""
-    print -r -- "  ${C_BOLD}Average:${C_RESET} $REPLY (${avg_score}/100)"
+    if [[ "$avg_grade" == "?" ]]; then
+      print -r -- "  ${C_BOLD}Average:${C_RESET} unknown"
+    else
+      print -r -- "  ${C_BOLD}Average:${C_RESET} $REPLY (${avg_score}/100)"
+    fi
   fi
   print -r -- ""
 
@@ -1189,8 +1263,8 @@ cmd_health() {
         found=false
         # Reuse already-collected worktrees instead of calling git worktree list per database
         for wt_entry in "${health_worktrees[@]}"; do
-          hw_branch="${wt_entry##*|}"
-          wt_db="$(db_name_for "$repo" "$hw_branch" "${wt_entry%%|*}")" || {
+          hw_branch="${wt_entry#*$'\0'}"
+          wt_db="$(db_name_for "$repo" "$hw_branch" "${wt_entry%%$'\0'*}")" || {
             warn "Database identity unknown for $hw_branch"
             found=true
             break
@@ -1223,7 +1297,7 @@ cmd_health() {
   print -r -- "${C_BOLD}Environment Files${C_RESET}"
   local missing_env=0
   for wt_entry in "${health_worktrees[@]}"; do
-    local env_path="${wt_entry%%|*}"
+    local env_path="${wt_entry%%$'\0'*}"
     if [[ -f "$env_path/.env.example" && ! -f "$env_path/.env" ]]; then
       [[ $missing_env -eq 0 ]] && warn "Worktrees missing .env file:"
       print -r -- "  ${C_YELLOW}!${C_RESET} ${env_path##*/}"
@@ -1298,7 +1372,7 @@ cmd_dashboard() {
 
   # Declare loop-scoped variables BEFORE the loop to avoid zsh local re-declaration bug
   local repo_name wt_path branch
-  local repo_wt_count repo_dirty repo_stale repo_grade_sum
+  local repo_wt_count repo_dirty repo_stale repo_grade_sum repo_scored
   local result grade rest score st age_days
   local avg_grade avg_score grade_colored
   local wt wt_branch wt_rest wt_grade wt_score wt_grade_colored
@@ -1320,6 +1394,7 @@ cmd_dashboard() {
     collect_worktree_statuses "$git_dir"
 
     repo_wt_count=0
+    repo_scored=0
     repo_dirty=0
     repo_stale=0
     repo_grade_sum=0
@@ -1327,8 +1402,8 @@ cmd_dashboard() {
     # Collect worktree info for this repo
     local wt_info=()
     for wt_entry in "${dash_worktrees[@]}"; do
-      wt_path="${wt_entry%%|*}"
-      branch="${wt_entry##*|}"
+      wt_path="${wt_entry%%$'\0'*}"
+      branch="${wt_entry#*$'\0'}"
       [[ -d "$wt_path" ]] || continue
 
       # Process this worktree entry
@@ -1340,13 +1415,16 @@ cmd_dashboard() {
       grade="${result%%|*}"
       rest="${result#*|}"
       score="${rest%%|*}"
-      repo_grade_sum=$((repo_grade_sum + score))
+      if [[ "$grade" != "?" ]]; then
+        repo_grade_sum=$((repo_grade_sum + score))
+        repo_scored=$((repo_scored + 1))
+      fi
 
       # Check dirty (cache first; git status only if the cache has no entry)
       if get_cached_status "$wt_path" dirty >/dev/null; then
         [[ "$REPLY" == dirty ]] && st=dirty || st=""
       else
-        st="$(git -C "$wt_path" status --porcelain 2>/dev/null)" || st=""
+        if ! st="$(git_status_bounded "$wt_path" --porcelain 2>/dev/null)" && [[ -e "$wt_path/.git" ]]; then st=unknown; fi
       fi
       if [[ -n "$st" ]]; then
         repo_dirty=$((repo_dirty + 1))
@@ -1365,8 +1443,8 @@ cmd_dashboard() {
 
     # Calculate average grade for repo
     avg_grade="?"
-    if (( repo_wt_count > 0 )); then
-      avg_score=$((repo_grade_sum / repo_wt_count))
+    if (( repo_scored > 0 && repo_scored == repo_wt_count )); then
+      avg_score=$((repo_grade_sum / repo_scored))
       score_to_grade "$avg_score"
       avg_grade="$REPLY"
     fi

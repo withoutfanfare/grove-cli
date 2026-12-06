@@ -239,13 +239,15 @@ lib/
 ├── 10-interactive.sh # fzf interactive flows
 ├── 11-resilience.sh  # Lock handling, recovery
 ├── 12-deps.sh        # Shared dependency management
+├── 13-removal-gate.sh # Runs wt-removal-check before every worktree removal
 ├── 99-main.sh        # usage() + argument dispatch
-└── commands/         # One file per command group (cmd_* functions)
+└── commands/         # One file per command group (cmd_* functions),
+                      #   e.g. trust.sh: prune-plan, prune-execute, removal-check
 
 tests/
-├── unit/             # Pure-function tests (12 .bats files: slugify, validation,
+├── unit/             # Pure-function tests (14 .bats files: slugify, validation,
 │                     #   db-naming, json-escape, services, …)
-├── integration/      # Command/config integration (14 .bats files: lifecycle,
+├── integration/      # Command/config integration (31 .bats files: lifecycle,
 │                     #   git-ops, navigation, completion-sync, …)
 ├── test-helper.bash  # Shared bash helpers + bash MIRRORS of zsh functions (keep in sync)
 └── fixtures/         # Test fixtures

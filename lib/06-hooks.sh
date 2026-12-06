@@ -76,6 +76,22 @@ _run_single_hook() {
   local db_name="$8"
   local hook_name="$9"
 
+  # A dry run names the hook and stops there: a hook may act for real.
+  if [[ "${DRY_RUN:-false}" == true ]]; then
+    print -r -- "     ${hook_script#$GROVE_HOOKS_DIR/}"
+    return 0
+  fi
+
+  # Older installed copies of the bundled Herd hooks act on a name without checking its owner.
+  if command -v herd >/dev/null 2>&1 && [[ "${hook_script:t}" == 01-herd-unsecure.sh && "$hook_name" == post-rm ]]; then
+    local site="${wt_path:t}" full="${app_url#*://}"
+    if ! grove_herd_site owned "$site" "$wt_path" 2>/dev/null ||
+       { [[ "$full" != "$site.test" ]] && { [[ "$full" != *."$site.test" ]] || ! grove_herd_site owned "${full%.test}" "$wt_path" 2>/dev/null; }; }; then
+      warn "Skipped Herd cleanup: cannot verify ownership of '$site' and its URL"
+      return 0
+    fi
+  fi
+
   # The subshell's exit status (and therefore this function's return value) is
   # the hook's own exit status, so callers can gate on pre-* hook failures.
   (
@@ -111,6 +127,22 @@ _run_single_hook() {
 
     exit $hook_status
   )
+}
+
+# skip_hooks_without_database — Return 0 (skip) when the database is unknown
+#
+# Pulling and rebasing never touch a database, so pull/sync proceed without
+# one. Their hooks might (migrations, cache rebuilds), so with no recorded
+# database they are skipped, with a warning when any would have run, rather
+# than run against whatever .env happens to point at.
+skip_hooks_without_database() {
+  local hook_name="$1" repo="$2" branch="$3" db_name="$4"
+  [[ -z "$db_name" ]] || return 1
+  setopt local_options bare_glob_qual
+  local -a pending=("$GROVE_HOOKS_DIR/$hook_name"(N) "$GROVE_HOOKS_DIR/$hook_name.d"/*(N-.) "$GROVE_HOOKS_DIR/$hook_name.d/$repo"/*(N-.))
+  (( ${#pending} == 0 )) ||
+    warn "Skipped $hook_name hooks: no database is recorded for '$branch' (record it in grove-database or DB_DATABASE in .env to run them)"
+  return 0
 }
 
 # run_hooks — Execute lifecycle hooks (global, numbered, and repo-specific) for an event
@@ -152,7 +184,7 @@ run_hooks() {
     if ! verify_hook_security "$hook_file"; then
       [[ $is_gating -eq 1 ]] && overall_status=1
     else
-      info "Running ${C_CYAN}$hook_name${C_RESET} hook..."
+      [[ "${DRY_RUN:-false}" == true ]] || info "Running ${C_CYAN}$hook_name${C_RESET} hook..."
       if ! _run_single_hook "$hook_file" "Hook ${C_CYAN}$hook_name${C_RESET}" \
         "$repo" "$branch" "$branch_slug" "$wt_path" "$app_url" "$db_name" "$hook_name"; then
         [[ $is_gating -eq 1 ]] && overall_status=1
@@ -208,6 +240,9 @@ run_hooks() {
     for entry in "${(on)hook_entries[@]}"; do
       hook_script="${entry##*$'\t'}"
 
+      case "${hook_script:t}" in
+        *.bak|*.orig|*'~'|*' copy.sh'|*' copy '<->.sh) continue ;;
+      esac
       if [[ ! -x "$hook_script" ]]; then
         dim "  Hook ${hook_script:t} exists but is not executable. Run: chmod +x $hook_script"
         [[ $is_gating -eq 1 ]] && overall_status=1
@@ -224,9 +259,10 @@ run_hooks() {
       display_path="$script_name"
       [[ "$hook_script" == "$repo_hooks_d/"* ]] && display_path="$repo/$script_name"
 
-      info "Running ${C_CYAN}$hook_name.d/$display_path${C_RESET}..."
+      [[ "${DRY_RUN:-false}" == true ]] || info "Running ${C_CYAN}$hook_name.d/$display_path${C_RESET}..."
       if ! _run_single_hook "$hook_script" "  $display_path" \
         "$repo" "$branch" "$branch_slug" "$wt_path" "$app_url" "$db_name" "$hook_name"; then
+        [[ "$hook_name" == post-add && "$script_name" == 03-create-database.sh ]] && return 1
         [[ $is_gating -eq 1 ]] && overall_status=1
       fi
     done

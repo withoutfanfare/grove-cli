@@ -131,7 +131,7 @@ cmd_info() {
 
   # Timestamps
   local created_at="" accessed_at="" last_commit_at=""
-  accessed_at="$(file_mtime "$wt_path")" || accessed_at=""
+  accessed_at="$(worktree_activity_time "$wt_path")" || accessed_at=""
   last_commit_at="$(git -C "$wt_path" log -1 --format=%ct 2>/dev/null)" || last_commit_at=""
 
   # Health score
@@ -327,16 +327,16 @@ cmd_recent() {
     collect_worktrees "$git_dir" repo_wts
 
     for wt_entry in "${repo_wts[@]}"; do
-      wt_path="${wt_entry%%|*}"
-      wt_branch="${wt_entry##*|}"
+      wt_path="${wt_entry%%$'\0'*}"
+      wt_branch="${wt_entry#*$'\0'}"
       [[ -d "$wt_path" ]] || continue
-      atime="$(file_mtime "$wt_path" || echo 0)"
+      atime="$(worktree_activity_time "$wt_path" || echo 0)"
       # Resolve the URL HERE, while this repo's config (GROVE_URL_SUBDOMAIN) is
       # loaded — resolving it later would apply the last repo's subdomain to
       # every entry. Keep URLs outside the delimited records: APP_URL may
       # contain characters that would otherwise change their framing.
       worktree_urls[$wt_path]="$(worktree_url "$repo_name" "$wt_branch" "$wt_path")"
-      worktrees+=("$atime|$repo_name|$wt_path|$wt_branch")
+      worktrees+=("$atime"$'\0'"$repo_name"$'\0'"$wt_path"$'\0'"$wt_branch")
     done
   done
 
@@ -349,10 +349,8 @@ cmd_recent() {
     return 0
   fi
 
-  # Sort by access time (newest first) using Zsh
-  # We still need sort for numerical sorting, but avoid head subprocess
-  local sorted_all
-  sorted_all=("${(f)$(printf '%s\n' "${worktrees[@]}" | sort -t'|' -k1 -rn)}")
+  # Sort the in-memory records numerically, newest first.
+  local -a sorted_all=("${(On)worktrees[@]}")
   # Take first N entries using Zsh array slicing
   local sorted=("${sorted_all[@]:0:$limit}")
 
@@ -361,13 +359,13 @@ cmd_recent() {
     local json_items=()
 
     for entry in "${sorted[@]}"; do
-      atime="${entry%%|*}"
-      rest="${entry#*|}"
-      repo="${rest%%|*}"
-      rest="${rest#*|}"
-      wt_path="${rest%%|*}"
+      atime="${entry%%$'\0'*}"
+      rest="${entry#*$'\0'}"
+      repo="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      wt_path="${rest%%$'\0'*}"
       url="${worktree_urls[$wt_path]}"
-      branch="${rest##*|}"
+      branch="${rest##*$'\0'}"
 
       # Check dirty status
       local dirty=false
@@ -405,12 +403,12 @@ cmd_recent() {
   local idx=0
   for entry in "${sorted[@]}"; do
     idx=$((idx + 1))
-    atime="${entry%%|*}"
-    rest="${entry#*|}"
-    repo="${rest%%|*}"
-    rest="${rest#*|}"
-    wt_path="${rest%%|*}"
-    branch="${rest##*|}"
+    atime="${entry%%$'\0'*}"
+    rest="${entry#*$'\0'}"
+    repo="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    wt_path="${rest%%$'\0'*}"
+    branch="${rest##*$'\0'}"
 
     # Format time
     now="$(_get_now)"
@@ -474,13 +472,22 @@ _clean_process_repo() {
   (( ${#clean_worktrees[@]} > 0 )) || { REPLY="0|0"; return; }
 
   local wt_path="" entry=""
-  local age_days nm_size vendor_size wt_saved folder nm_human v_human du_out
+  local age_days nm_size vendor_size wt_saved folder nm_human v_human du_out changes index_path activity_time now
 
   for entry in "${clean_worktrees[@]}"; do
-    wt_path="${entry%%|*}"
+    wt_path="${entry%%$'\0'*}"
     [[ -d "$wt_path" ]] || continue
 
+    changes="$(git -C "$wt_path" status --porcelain -- . ':(exclude)node_modules' ':(exclude)vendor' 2>/dev/null)" || continue
+    [[ -z "$changes" ]] || continue
+    worktree_current_link_for "$wt_path" >/dev/null && continue
+
     age_days="$(get_commit_age_days "$wt_path")"
+    now="$(_get_now)"
+    for index_path in "$wt_path" "$(git -C "$wt_path" rev-parse --git-path index 2>/dev/null)"; do
+      activity_time="$(file_mtime "$index_path")" || { age_days=0; break; }
+      (( (now - activity_time) / 86400 < age_days )) && age_days=$(( (now - activity_time) / 86400 ))
+    done
 
     if (( age_days > inactive_days )); then
       nm_size=0
@@ -582,6 +589,17 @@ cmd_clean() {
 
   if [[ -n "$repo" ]]; then
     validate_name "$repo" "repository"
+    if [[ "$dry_run" != true ]]; then
+      _clean_process_repo "$repo" "$inactive_days" true
+      if (( ${REPLY##*|} == 0 )); then
+        ok "No inactive worktrees with cleanable dependencies found"
+        return 0
+      fi
+      if ! confirm "Delete node_modules/vendor for ${REPLY##*|} inactive worktree(s) in '$repo'?"; then
+        dim "  Aborted — nothing deleted"
+        return 0
+      fi
+    fi
     _clean_process_repo "$repo" "$inactive_days" "$dry_run"
     total_saved="${REPLY%%|*}"
     cleaned="${REPLY##*|}"

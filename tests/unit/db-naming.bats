@@ -22,27 +22,27 @@ teardown() {
 
 @test "db_name_for: simple repo and branch" {
   result="$(db_name_for "myapp" "main")"
-  [ "$result" = "myapp__main" ]
+  [[ "$result" =~ ^myapp__main__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: replaces slashes with underscores" {
   result="$(db_name_for "myapp" "feature/login")"
-  [ "$result" = "myapp__feature_login" ]
+  [[ "$result" =~ ^myapp__feature_login__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: replaces dashes with underscores" {
   result="$(db_name_for "my-app" "feature/new-feature")"
-  [ "$result" = "my_app__feature_new_feature" ]
+  [[ "$result" =~ ^my_app__feature_new_feature__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: handles nested branches" {
   result="$(db_name_for "myapp" "feature/user/auth")"
-  [ "$result" = "myapp__feature_user_auth" ]
+  [[ "$result" =~ ^myapp__feature_user_auth__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: preserves underscores" {
   result="$(db_name_for "my_app" "feature/my_feature")"
-  [ "$result" = "my_app__feature_my_feature" ]
+  [[ "$result" =~ ^my_app__feature_my_feature__[a-f0-9]{12}$ ]]
 }
 
 # ============================================================================
@@ -52,7 +52,7 @@ teardown() {
 @test "db_name_for: short name under 64 chars" {
   result="$(db_name_for "myapp" "feature/short")"
   [ ${#result} -lt 64 ]
-  [ "$result" = "myapp__feature_short" ]
+  [[ "$result" =~ ^myapp__feature_short__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: names near 64 char limit are within bounds" {
@@ -76,9 +76,9 @@ teardown() {
   # Result should be at most 64 characters
   [ ${#result} -le 64 ]
 
-  # Result should contain hash suffix (8 chars)
+  # Result should contain hash suffix (12 chars)
   # Format: truncated_repo__hash
-  [[ "$result" =~ ^[a-zA-Z0-9_]+__[a-f0-9]{8}$ ]]
+  [[ "$result" =~ ^[a-zA-Z0-9_]+__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: very long repo name truncated" {
@@ -151,23 +151,23 @@ teardown() {
 
 @test "db_name_for: single char repo and branch" {
   result="$(db_name_for "a" "b")"
-  [ "$result" = "a__b" ]
+  [[ "$result" =~ ^a__b__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: numeric repo name" {
   result="$(db_name_for "app123" "feature/test")"
-  [ "$result" = "app123__feature_test" ]
+  [[ "$result" =~ ^app123__feature_test__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: dots in branch name become underscores" {
   result="$(db_name_for "myapp" "release/v1.2.3")"
   # Dots are slugified to dashes, then dashes become underscores for MySQL
-  [ "$result" = "myapp__release_v1_2_3" ]
+  [[ "$result" =~ ^myapp__release_v1_2_3__[a-f0-9]{12}$ ]]
 }
 
 @test "db_name_for: neutralises backticks (identifier breakout defence)" {
   # Backticks are stripped so the name can never break out of a `quoted`
   # MySQL identifier even if a caller bypasses upstream validation.
   result="$(db_name_for 'my`app' 'feat`ure/x')"
-  [ "$result" = "myapp__feature_x" ]
+  [[ "$result" =~ ^my_app__feat_ure_x__[a-f0-9]{12}$ ]]
 }

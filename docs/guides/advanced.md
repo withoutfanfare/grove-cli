@@ -616,6 +616,7 @@ lib/
 ├── 10-interactive.sh  # Interactive wizard (fzf-based)
 ├── 11-resilience.sh   # Retry logic, function-based transactions, lock cleanup
 ├── 12-deps.sh         # Dependency sharing (vendor/node_modules)
+├── 13-removal-gate.sh # Runs wt-removal-check before every worktree removal
 ├── 99-main.sh         # Entry point, usage, flag parsing
 └── commands/
     ├── lifecycle.sh      # add (with cleanup trap), rm, move, clone, fresh, restructure
@@ -627,7 +628,8 @@ lib/
     ├── discovery.sh      # info, recent, clean
     ├── config.sh         # config, templates, alias, setup, group (with injection prevention)
     ├── laravel.sh        # migrate, tinker
-    └── services.sh       # services: status/start/stop/restart/add/remove/apps/horizon/logs/doctor
+    ├── services.sh       # services: status/start/stop/restart/add/remove/apps/horizon/logs/doctor
+    └── trust.sh          # prune-plan, prune-execute, removal-check (JSON for the desktop app)
 ```
 
 ### Building from Source
@@ -694,6 +696,7 @@ Modules are sourced in numeric order. Each module may depend on functions from e
 | `10-interactive.sh` | core, paths, templates |
 | `11-resilience.sh` | core |
 | `12-deps.sh` | core |
+| `13-removal-gate.sh` | core |
 | `commands/*.sh` | All above |
 
 ### Adding a New Command
@@ -713,11 +716,11 @@ Modules are sourced in numeric order. Each module may depend on functions from e
 
 ### Adding a New Module
 
-1. Create the module file. A **core** module gets a numeric prefix in `lib/` (e.g. `lib/13-newmodule.sh`); a **command** module goes in `lib/commands/`.
+1. Create the module file. A **core** module gets a numeric prefix in `lib/` (e.g. `lib/14-newmodule.sh`); a **command** module goes in `lib/commands/`.
 2. Add a shebang and module comment:
    ```zsh
    #!/usr/bin/env zsh
-   # 13-newmodule.sh - Description of module purpose
+   # 14-newmodule.sh - Description of module purpose
    ```
 3. Register it in the right array in `build.sh`, **preserving dependency order**: core modules go in `MODULES`, command modules go in `COMMAND_MODULES`.
 4. Run `./build.sh` and test
@@ -1006,6 +1009,7 @@ grove-cli/
 │   ├── 10-interactive.sh      # Interactive wizard
 │   ├── 11-resilience.sh       # Retry, transactions, locks
 │   ├── 12-deps.sh             # Dependency sharing
+│   ├── 13-removal-gate.sh     # Removal gate (wt-removal-check)
 │   ├── 99-main.sh             # Entry point, usage, flags
 │   └── commands/
 │       ├── lifecycle.sh       # add, rm, move, clone, fresh, restructure
@@ -1017,7 +1021,8 @@ grove-cli/
 │       ├── discovery.sh       # info, recent, clean
 │       ├── config.sh          # config, templates, alias, setup, group
 │       ├── laravel.sh         # migrate, tinker
-│       └── services.sh        # services (Supervisor, Horizon, Reverb, scheduler)
+│       ├── services.sh        # services (Supervisor, Horizon, Reverb, scheduler)
+│       └── trust.sh           # prune-plan, prune-execute, removal-check
 │
 ├── tests/                      # BATS test suite
 │   ├── unit/                  # Unit tests

@@ -38,7 +38,7 @@ teardown() {
 grove_run() {
   run --separate-stderr env \
     HOME="$TEST_TEMP_DIR/home" \
-    PATH="/usr/bin:/bin" \
+    PATH="$GROVE_TEST_BIN:/usr/bin:/bin" \
     HERD_ROOT="$HERD_ROOT" \
     GROVE_HOOKS_DIR="$GROVE_HOOKS_DIR" \
     GROVE_TEMPLATES_DIR="$TEST_TEMP_DIR/.grove/templates" \
@@ -57,7 +57,7 @@ grove_run() {
   grove_run -t local-only add testrepo feature/quiet main --dir quiet --force
   [ "$status" -eq 0 ]
   [ -z "$(git -C "$SEED" branch --list feature/quiet)" ]
-  [ "$(git -C "$HERD_ROOT/testrepo-worktrees/quiet" branch --show-current)" = "feature/quiet" ]
+  [ "$(git -C "$(worktree_path_for testrepo feature/quiet quiet)" branch --show-current)" = "feature/quiet" ]
   [[ "$stderr" == *"Skipping push (GROVE_SKIP_PUSH=true): git push -u origin feature/quiet"* ]]
   [[ "$stderr" != *"Remote branch created"* ]]
 }
@@ -74,4 +74,37 @@ grove_run() {
   grove_run add testrepo feature/quiet main --dir quiet --dry-run
   [ "$status" -eq 0 ]
   [[ "$output" == *"Push branch to remote and set up tracking"* ]]
+}
+
+@test "add: a new branch starts from origin's base when the bare repo's local base is only behind" {
+  git -C "$SEED" commit -q --allow-empty -m "landed after the clone"
+  grove_run add testrepo feature/fresh main --dir fresh --force
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$(worktree_path_for testrepo feature/fresh fresh)" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse main)" ]
+}
+
+@test "add: a local base with commits origin lacks is kept" {
+  local bare="$HERD_ROOT/testrepo.git" mine
+  mine="$(git --git-dir="$bare" -c user.email=t@t.t -c user.name=T commit-tree -p main -m "local only" 'main^{tree}')"
+  git --git-dir="$bare" update-ref refs/heads/main "$mine"
+  git -C "$SEED" commit -q --allow-empty -m "landed after the clone"
+  grove_run add testrepo feature/mine main --dir mine --force
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$(worktree_path_for testrepo feature/mine mine)" rev-parse HEAD)" = "$mine" ]
+}
+
+@test "add requests the complete origin base refspec" {
+  export GIT_TRACE="$TEST_TEMP_DIR/git-trace"
+  grove_run -t local-only add testrepo feature/base origin/main --force
+  [ "$status" -eq 0 ]
+  grep -F 'fetch origin main:refs/remotes/origin/main' "$GIT_TRACE"
+}
+
+@test "add accepts a template name after the long flag" {
+  grove_run add testrepo feature/quiet main --template --dry-run
+  [ "$status" -ne 0 ]
+  [[ "$stderr" == *"Template name required"* ]]
+  grove_run add testrepo feature/quiet main --template local-only --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Skip the push (GROVE_SKIP_PUSH=true)"* ]]
 }

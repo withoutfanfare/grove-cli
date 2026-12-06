@@ -1,6 +1,18 @@
 #!/usr/bin/env zsh
 # 03-paths.sh - Path resolution, worktree detection, URL generation
 
+# Return the live-site link selecting this worktree, if any (including relative links).
+worktree_current_link_for() {
+  local wt_path="$1" site_link
+  for site_link in "$HERD_ROOT"/*-current(N@); do
+    if [[ "${site_link:A}" == "${wt_path:A}" ]]; then
+      print -r -- "$site_link"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # slugify_string — Shared slug transform (sets REPLY)
 #
 # Lowercase, replace every run of non-[a-z0-9] with a single dash, then trim
@@ -23,7 +35,7 @@ slugify_branch() {
   slugify_string "$1"
 }
 
-# site_name_for — Generate an SSL-safe site label for a worktree domain.
+# Previous releases used this label. It is still needed to recognise their folders.
 #
 # The label is used BOTH as the worktree folder name AND as the host label in
 # the Herd URL: [<subdomain>.]<label>.test. It must therefore be short enough
@@ -32,7 +44,7 @@ slugify_branch() {
 # unconfirmed (reportedly ~60, and it is unclear whether ".test" counts), so we
 # default conservatively and keep a safety buffer. The budget subtracts every
 # part of the hostname that is NOT the label.
-site_name_for() {
+legacy_site_name_for() {
   local repo="$1"
   local branch="$2"
 
@@ -88,6 +100,27 @@ site_name_for() {
   print -r -- "${truncated}-${hash_suffix}"
 }
 
+# Hash the original names before slugification, including their boundary.
+worktree_identity_hash() {
+  local digest
+  digest="$(printf '%s\0%s' "$1" "$2" | shasum -a 256)" || return 1
+  [[ "${digest%% *}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  print -r -- "${digest:0:12}"
+}
+
+site_name_for() {
+  local repo="$1" branch="$2" label="${4:-$2}" hash
+  local budget=$(( ${GROVE_MAX_HOSTNAME:-60} - 9 ))
+  [[ -z "${GROVE_URL_SUBDOMAIN:-}" ]] || (( budget -= ${#GROVE_URL_SUBDOMAIN} + 1 ))
+  budget="${3:-$budget}"
+  (( budget >= 14 )) || { print -u2 -- "Hostname budget is too small for a unique site label"; return 1; }
+  (( budget > 63 )) && budget=63
+  hash="$(worktree_identity_hash "$repo" "$branch")" || return 1
+  slugify_string "$repo-$label"
+  local prefix="${REPLY:0:$((budget - 13))}"
+  print -r -- "${${prefix%-}:-w}-$hash"
+}
+
 # extract_feature_name — Return last path segment of a branch name
 extract_feature_name() {
   local branch="$1"
@@ -107,25 +140,39 @@ check_branch_directory_match() {
   local actual_branch="$2"
   local repo="$3"
 
-  # Skip bare repo and main worktree (e.g., scooda for staging), and detached
-  # worktrees: they have no branch, so no directory name can "match" one.
-  local folder="${wt_path:t}"
-  if [[ "$folder" != *"--"* || "$actual_branch" == "$GROVE_DETACHED_BRANCH" || -z "$actual_branch" ]]; then
-    print -r -- "skip"
-    return 0
-  fi
-
-  # Extract the slug from directory name (part after repo--)
-  local dir_slug="${folder#*--}"
-
-  # Slugify the actual branch
-  slugify_branch "$actual_branch"
-  local branch_slug="$REPLY"
-
-  if [[ "$dir_slug" != "$branch_slug" ]]; then
-    print -r -- "mismatch|$branch_slug"
+  local folder="${wt_path:t}" parent="${wt_path:h}" expected
+  if [[ -z "$actual_branch" || "$actual_branch" == "${GROVE_DETACHED_BRANCH:-(detached)}" ]]; then
+    print -r -- skip
+  elif [[ "${parent:t}" == "${repo}-worktrees" ]]; then
+    local hash; hash="$(worktree_identity_hash "$repo" "$actual_branch")" || return 1
+    if [[ "$folder" == *-"$hash" || "$folder" == "$(legacy_site_name_for "$repo" "$actual_branch")" ]]; then
+      print -r -- ok
+    else
+      # An explicit move preserves the per-worktree database record and its identity hash.
+      local sidecar
+      if [[ -d "$wt_path" ]] && sidecar="$(worktree_database_file "$wt_path")" &&
+          [[ -f "$sidecar" && ! -L "$sidecar" && "$(<"$sidecar")" == *"__$hash" ]]; then
+        print -r -- ok
+        return 0
+      fi
+      # A custom folder (--dir, or a repo with no per-worktree database) is still on the
+      # branch it was made for when its own HEAD log records no branch switch.
+      # shortcut: an empty or expired HEAD log (90 days idle) proves nothing, so it still warns.
+      local head_log
+      if [[ -d "$wt_path" ]] &&
+          head_log="$(git -C "$wt_path" reflog show --format=%gs HEAD 2>/dev/null)" &&
+          [[ -n "$head_log" && "$head_log" != *"checkout: moving from "* ]]; then
+        print -r -- ok
+        return 0
+      fi
+      expected="$(site_name_for "$repo" "$actual_branch")" || return 1
+      print -r -- "mismatch|$expected"
+    fi
+  elif [[ "$folder" == "${repo}--"* ]]; then
+    slugify_branch "$actual_branch"
+    [[ "$folder" == "${repo}--$REPLY" ]] && print -r -- ok || print -r -- "mismatch|${repo}--$REPLY"
   else
-    print -r -- "ok"
+    print -r -- skip
   fi
 }
 
@@ -206,6 +253,32 @@ resolve_detached_worktree_path() {
   return 1
 }
 
+# worktree_lock_reason — Succeed when Git has the worktree locked; REPLY holds the reason
+#
+# The lock is Git's own (`git worktree lock`), so `grove lock`, Git, Codex and
+# other worktree tools all see the same thing. Read from the repository, not the
+# folder, so a locked worktree whose folder is offline still reads as locked.
+worktree_lock_reason() {
+  local git_dir="$1" target="${2:A}" line wt=""
+  REPLY=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt="${line#worktree }" ;;
+      locked|"locked "*)
+        if [[ "${wt:A}" == "$target" ]]; then
+          REPLY="${${line#locked}# }"
+          # Git quotes a reason holding quotes or backslashes ("{\"owner\":…}"); show it plainly.
+          if [[ "$REPLY" == \"*\" ]]; then
+            REPLY="${${REPLY:1:-1}//\\\"/\"}"
+            REPLY="${REPLY//\\\\/\\}"
+          fi
+          return 0
+        fi ;;
+    esac
+  done < <(git --git-dir="$git_dir" worktree list --porcelain 2>/dev/null)
+  return 1
+}
+
 # detect_current_worktree — Auto-detect repo and branch from cwd (sets DETECTED_REPO/BRANCH)
 detect_current_worktree() {
   DETECTED_REPO=""
@@ -217,8 +290,21 @@ detect_current_worktree() {
   # Get the worktree root
   local wt_root; wt_root="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
 
+  # Registered checkouts can live outside HERD_ROOT. Compare Git directories
+  # before attempting to infer a repository name from the folder layout.
+  local common registered
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  for registered in "$HERD_ROOT"/*.git(N@); do
+    if [[ "${registered:A}" == "${common:A}" ]]; then
+      DETECTED_REPO="${${registered:t}%.git}"
+      DETECTED_BRANCH="$(git branch --show-current 2>/dev/null)" || return 1
+      [[ -n "$DETECTED_BRANCH" ]]
+      return $?
+    fi
+  done
+
   # Check if the worktree is under HERD_ROOT
-  [[ "$wt_root" == "$HERD_ROOT"/* ]] || return 1
+  [[ "${wt_root:A}" == "${HERD_ROOT:A}"/* ]] || return 1
 
   # Get the folder name and parent
   local folder="${wt_root:t}"
@@ -249,7 +335,7 @@ detect_current_worktree() {
 
   # Get the current branch
   DETECTED_BRANCH="$(git branch --show-current 2>/dev/null)" || return 1
-  [[ -n "$DETECTED_BRANCH" ]] || return 1
+  [[ -n "$DETECTED_BRANCH" || "${1:-}" == --allow-detached ]] || return 1
 
   return 0
 }
@@ -298,7 +384,7 @@ git_dir_for() {
 worktree_path_for() {
   local repo="$1"
   local branch="$2"
-  local site_name; site_name="$(site_name_for "$repo" "$branch")"
+  local site_name; site_name="$(site_name_for "$repo" "$branch" "" "${3:-}")" || return 1
   print -r -- "$HERD_ROOT/${repo}-worktrees/${site_name}"
 }
 
@@ -306,7 +392,7 @@ worktree_path_for() {
 url_for() {
   local repo="$1"
   local branch="$2"
-  local site_name; site_name="$(site_name_for "$repo" "$branch")"
+  local site_name; site_name="$(site_name_for "$repo" "$branch" "" "${3:-}")" || return 1
 
   # Build URL: [subdomain.]site-name.test
   # Site name is the folder name under {repo}-worktrees/
@@ -345,7 +431,7 @@ resolve_recent_shortcut() {
   while IFS= read -r line; do
     if [[ -z "$line" ]]; then
       if [[ -n "$wt_path" && -n "$branch" && "$wt_path" != *.git && -d "$wt_path" ]]; then
-        mtime="$(file_mtime "$wt_path" || echo 0)"
+        mtime="$(worktree_activity_time "$wt_path" || echo 0)"
         entries+=("$mtime|$branch")
       fi
       wt_path=""
@@ -358,7 +444,7 @@ resolve_recent_shortcut() {
 
   # Handle last entry
   if [[ -n "$wt_path" && -n "$branch" && "$wt_path" != *.git && -d "$wt_path" ]]; then
-    mtime="$(file_mtime "$wt_path" || echo 0)"
+    mtime="$(worktree_activity_time "$wt_path" || echo 0)"
     entries+=("$mtime|$branch")
   fi
 

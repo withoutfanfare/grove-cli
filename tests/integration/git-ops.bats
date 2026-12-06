@@ -138,6 +138,9 @@ _setup_conflict_repo() {
   run --separate-stderr -- zsh -c "source '$GIT_OPS_FNS'; JSON_OUTPUT=true; _pull_all_for_repo 'repo' '$root/repo.git'"
   [ "$status" -eq 0 ]
 
+  [ "$(git -C "$root/wt-feature" symbolic-ref --short HEAD)" = feature ]
+  [ -z "$(git -C "$root/wt-feature" status --porcelain)" ]
+
   # The single line of stdout must be valid JSON (the critical data contract).
   printf '%s\n' "$output" | python3 -c 'import json,sys; json.load(sys.stdin)'
 
@@ -185,7 +188,7 @@ assert "\n" in w["message"], w["message"]
     git init -q -b main --bare "$HERD_ROOT/$repo.git"
   done
 
-  run zsh -c "source '$GIT_OPS_FNS'; HERD_ROOT='$HERD_ROOT'; ALL_REPOS=true; GROVE_MAX_PARALLEL=2; cmd_prune"
+  run zsh -c "set -e; source '$GIT_OPS_FNS'; error_exit() { print -r -- \"ERR:\$2\" >&2; exit \"\${3:-1}\"; }; HERD_ROOT='$HERD_ROOT'; ALL_REPOS=true; GROVE_MAX_PARALLEL=2; cmd_prune"
   [ "$status" -eq 0 ]
 
   # One success line per repo (parallel_run reports via the stubbed ok()).
@@ -197,6 +200,7 @@ assert "\n" in w["message"], w["message"]
 
   # The summary notification reports all five as succeeded, none failed.
   [[ "$output" == *"5 success, 0 failed"* ]]
+  [[ "$output" != *"Usage:"* ]]
 }
 
 # ============================================================================
@@ -399,4 +403,35 @@ assert w["success"] is False and w["already_up_to_date"] is False, w
 assert "Fetch failed" in w["message"], w
 assert d["summary"]["failed"]==1, d
 '
+}
+
+@test "prune excludes the local comparison base and the bare HEAD even if both are unprotected" {
+  git init -qb trunk "$TEST_TEMP_DIR/seed"
+  git -C "$TEST_TEMP_DIR/seed" commit -qm init --allow-empty
+  git clone -q --bare "$TEST_TEMP_DIR/seed" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" branch develop
+  run zsh -c "set -e; source '$GIT_OPS_FNS'
+load_repo_config() { DEFAULT_BASE=refs/heads/develop; }
+is_protected_branch() { return 1; }
+GROVE_TEST_GIT_DIR='$HERD_ROOT/app.git'; JSON_OUTPUT=true; FORCE=false
+cmd_prune app"
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["merged_branches"] == []'
+}
+
+@test "prune reports failure when no comparison base resolves" {
+  git init -qb trunk "$TEST_TEMP_DIR/source"
+  git -C "$TEST_TEMP_DIR/source" commit --allow-empty -qm init
+  git clone -q --bare "$TEST_TEMP_DIR/source" "$HERD_ROOT/app.git"
+  git --git-dir="$HERD_ROOT/app.git" worktree add -q --detach "$TEST_TEMP_DIR/offline" HEAD
+  local admin
+  admin=$(git -C "$TEST_TEMP_DIR/offline" rev-parse --absolute-git-dir)
+  mv "$TEST_TEMP_DIR/offline" "$TEST_TEMP_DIR/away"
+  run zsh -c "set -e; source '$GIT_OPS_FNS'
+load_repo_config() { DEFAULT_BASE=missing; }
+GROVE_TEST_GIT_DIR='$HERD_ROOT/app.git'; FORCE=false; JSON_OUTPUT=true
+cmd_prune app"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *missing* ]]
+  [ -f "$admin/HEAD" ]
 }

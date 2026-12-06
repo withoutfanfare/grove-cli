@@ -22,7 +22,7 @@ cmd_fetch() {
 
   # Auto-detect from the current directory, matching pull/sync — running
   # `grove fetch` inside a worktree should mean "this repo".
-  if [[ -z "$repo" ]] && detect_current_worktree; then
+  if [[ -z "$repo" ]] && detect_current_worktree --allow-detached; then
     repo="$DETECTED_REPO"
     [[ "$JSON_OUTPUT" == true ]] || dim "  Detected: $repo"
   fi
@@ -44,6 +44,23 @@ cmd_fetch() {
 
   [[ "$JSON_OUTPUT" == true ]] || ok "Fetched $repo"
   return 0
+}
+
+# Only unwind a rebase started by this pull. A pre-existing rebase belongs to the user.
+_pull_rebase() {
+  local wt="$1" admin rc
+  shift
+  admin="$(git -C "$wt" rev-parse --absolute-git-dir)" || return 1
+  if [[ -d "$admin/rebase-merge" || -d "$admin/rebase-apply" ]]; then
+    print -r -- "A rebase is already in progress" >&2
+    return 1
+  fi
+  LC_ALL=C git -C "$wt" "$@" && return 0
+  rc=$?
+  if [[ -d "$admin/rebase-merge" || -d "$admin/rebase-apply" ]]; then
+    git -C "$wt" rebase --abort || print -r -- "Could not abort the failed rebase" >&2
+  fi
+  return $rc
 }
 
 # cmd_pull — Pull latest changes for a single worktree with rebase
@@ -78,28 +95,26 @@ cmd_pull() {
 
   load_repo_config "$git_dir"
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
-  local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" ||
-    error_exit "DATABASE_UNKNOWN" "cannot determine database for '$branch'; record its database in grove-database or DB_DATABASE in .env before continuing" 5
+  # Unknown is fine here: an agent worktree may have no database of its own.
+  # The name only feeds post-pull hooks, which skip_hooks_without_database guards.
+  local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" || db_name=""
 
   # Capture pull output and exit code for JSON support
-  local pull_output pull_exit_code=0
+  local pull_output pull_exit_code=0 before_sha=""
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    before_sha="$(git -C "$wt_path" rev-parse --verify HEAD)" || return 4
+  fi
   [[ "$JSON_OUTPUT" != true ]] && info "Pulling latest changes in ${C_MAGENTA}$branch${C_RESET}..."
-  pull_output="$(git -C "$wt_path" pull --rebase 2>&1)" || pull_exit_code=$?
+  pull_output="$(_pull_rebase "$wt_path" pull --rebase 2>&1)" || pull_exit_code=$?
 
   if [[ "$JSON_OUTPUT" == true ]]; then
     local already_up_to_date=false conflicts=false commits_pulled=0
 
-    if [[ "$pull_output" == *"Already up to date"* ]]; then
-      already_up_to_date=true
-    elif (( pull_exit_code != 0 )) && [[ "$pull_output" == *"CONFLICT"* ]]; then
+    if (( pull_exit_code == 0 )); then
+      [[ "$before_sha" == "$(git -C "$wt_path" rev-parse HEAD)" ]] && already_up_to_date=true
+      commits_pulled="$(git -C "$wt_path" rev-list --count "$before_sha..@{upstream}" 2>/dev/null)" || commits_pulled=0
+    elif [[ "$pull_output" == *"CONFLICT"* ]]; then
       conflicts=true
-    fi
-
-    # Extract commit count from "Updating abc123..def456" in pull output
-    if [[ "$pull_output" =~ Updating\ ([a-f0-9]+)\.\.([a-f0-9]+) ]]; then
-      local from_sha="${match[1]}"
-      local to_sha="${match[2]}"
-      commits_pulled="$(git -C "$wt_path" rev-list --count "$from_sha".."$to_sha" 2>/dev/null)" || commits_pulled=0
     fi
 
     local success_bool; [[ $pull_exit_code -eq 0 ]] && success_bool="true" || success_bool="false"
@@ -108,7 +123,8 @@ cmd_pull() {
 
     # Run post-pull hooks even for JSON output (only on success)
     if (( pull_exit_code == 0 )); then
-      run_hooks "post-pull" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" >/dev/null 2>&1
+      skip_hooks_without_database "post-pull" "$repo" "$branch" "$db_name" ||
+        run_hooks "post-pull" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" >/dev/null 2>&1
     fi
     # Normalise the failure exit to grove's curated GIT_ERROR code (4) so JSON and text
     # modes agree; raw git status (often 1) is meaningless to callers. Keep 0 on success.
@@ -125,7 +141,8 @@ cmd_pull() {
   ok "Pull complete"
 
   # Run post-pull hooks
-  run_hooks "post-pull" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
+  skip_hooks_without_database "post-pull" "$repo" "$branch" "$db_name" ||
+    run_hooks "post-pull" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
 }
 
 # cmd_pull_all — Pull latest changes for all worktrees in a repository in parallel
@@ -215,8 +232,8 @@ _pull_all_for_repo() {
   [[ "$max_jobs" =~ ^[1-9][0-9]*$ ]] || max_jobs=4
   local wt_path wt_branch
   for wt_entry in "${worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    wt_branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    wt_branch="${wt_entry#*$'\0'}"
 
     # Sliding window: before starting job idx, wait for job idx - max_jobs.
     (( idx >= max_jobs )) && { wait "${pids[idx - max_jobs + 1]}" 2>/dev/null || true; }
@@ -240,7 +257,7 @@ _pull_all_for_repo() {
         commits_pulled="$(git -C "$wt_path" rev-list --count 'HEAD..@{upstream}' 2>/dev/null)" || commits_pulled=0
         # No upstream argument: rebase then uses the configured upstream with
         # --fork-point, as `git pull --rebase` does.
-        pull_output="$(git -C "$wt_path" rebase 2>&1)" || pull_exit_code=$?
+        pull_output="$(_pull_rebase "$wt_path" rebase 2>&1)" || pull_exit_code=$?
         # Drop rebase's progress redraws (CR and "erase line" escapes).
         pull_output="${pull_output//$'\e'\[K/}"
         pull_output="${pull_output//$'\r'/}"
@@ -283,7 +300,7 @@ _pull_all_for_repo() {
     local result_data result_status already_up commits msg success _je_branch
     idx=0
     for wt_entry in "${worktrees[@]}"; do
-      wt_branch="${wt_entry##*|}"
+      wt_branch="${wt_entry#*$'\0'}"
       json_escape "$wt_branch"; _je_branch="$REPLY"
       if [[ ! -f "$tmpdir/$idx" ]]; then
         # No result file: the job died before recording its outcome. Emit an explicit
@@ -337,7 +354,7 @@ _pull_all_for_repo() {
   local result_data result_status
   idx=0
   for wt_entry in "${worktrees[@]}"; do
-    wt_branch="${wt_entry##*|}"
+    wt_branch="${wt_entry#*$'\0'}"
     if [[ -f "$tmpdir/$idx" ]]; then
       result_data="$(cat "$tmpdir/$idx")"
       # Parse JSON using pure Zsh (zero subprocess spawns)
@@ -402,8 +419,8 @@ cmd_sync() {
   [[ -d "$wt_path" ]] || die_wt_not_found "$repo" "$wt_path"
 
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
-  local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" ||
-    error_exit "DATABASE_UNKNOWN" "cannot determine database for '$branch'; record its database in grove-database or DB_DATABASE in .env before continuing" 5
+  # As in cmd_pull: unknown only matters to post-sync hooks, which are guarded.
+  local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" || db_name=""
 
   # Use provided base, or the worktree's configured base, or default
   [[ -n "$base" ]] || base="$(worktree_base_for "$wt_path" "$DEFAULT_BASE")"
@@ -412,7 +429,8 @@ cmd_sync() {
   validate_git_ref "$base" "base ref"
 
   [[ "$JSON_OUTPUT" != true ]] && info "Fetching latest..."
-  git --git-dir="$git_dir" fetch --all --prune --quiet 2>/dev/null || { [[ "$JSON_OUTPUT" != true ]] && warn "Fetch failed (continuing with local refs)"; }
+  git --git-dir="$git_dir" fetch --all --prune --quiet ||
+    error_exit "GIT_ERROR" "fetch failed. Sync stopped before rebasing onto stale refs" 4
 
   # Check for uncommitted changes
   if [[ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]]; then
@@ -428,7 +446,7 @@ cmd_sync() {
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then
     local sync_output sync_exit_code=0
-    sync_output="$(git -C "$wt_path" rebase "$base" 2>&1)" || sync_exit_code=$?
+    sync_output="$(LC_ALL=C git -C "$wt_path" rebase "$base" 2>&1)" || sync_exit_code=$?
 
     local conflicts=false commits_rebased=0
 
@@ -454,7 +472,8 @@ cmd_sync() {
 
     # Run post-sync hooks even for JSON output (only on success)
     if (( sync_exit_code == 0 )); then
-      run_hooks "post-sync" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" >/dev/null 2>&1
+      skip_hooks_without_database "post-sync" "$repo" "$branch" "$db_name" ||
+        run_hooks "post-sync" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" >/dev/null 2>&1
     fi
     # Normalise the failure exit to grove's curated GIT_ERROR code (4) so JSON and text
     # modes agree; raw git status (often 1) is meaningless to callers. Keep 0 on success.
@@ -472,7 +491,8 @@ cmd_sync() {
   ok "Sync complete"
 
   # Run post-sync hooks
-  run_hooks "post-sync" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
+  skip_hooks_without_database "post-sync" "$repo" "$branch" "$db_name" ||
+    run_hooks "post-sync" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
 }
 
 # cmd_prune — Prune stale worktree references and optionally delete merged branches
@@ -516,7 +536,7 @@ cmd_prune() {
     parallel_run _prune_all_results "${operations[@]}" || true
 
     notify "grove prune" "Completed: $_prune_success success, $_prune_failed failed"
-    (( _prune_failed == 0 ))
+    return $(( _prune_failed == 0 ? 0 : 1 ))
   fi
 
   # Single repo mode
@@ -526,19 +546,6 @@ cmd_prune() {
 
   local git_dir; git_dir="$(git_dir_for "$repo")"
   ensure_bare_repo "$git_dir"
-
-  # Prune stale worktrees and capture output. Force LC_ALL=C so the verbose output
-  # stays in English — we screen-scrape "Removing" below to count pruned refs, and a
-  # localised git would silently report zero on non-English systems.
-  [[ "$JSON_OUTPUT" != true ]] && info "Pruning stale worktrees..."
-  local prune_output; prune_output="$(LC_ALL=C git --git-dir="$git_dir" worktree prune -v 2>&1)" || true
-  local stale_refs_pruned=0
-  if [[ -n "$prune_output" ]]; then
-    # Count "Removing …" lines in zsh (no print | grep pipeline).
-    local -a prune_lines=("${(@f)prune_output}")
-    stale_refs_pruned=${#${(M)prune_lines:#*Removing*}}
-  fi
-  [[ "$JSON_OUTPUT" != true ]] && [[ -n "$prune_output" ]] && print -r -- "$prune_output"
 
   # Determine the base branch to compare against: the repo's configured base, with
   # sensible fallbacks. Avoids hardcoding origin/staging on main-based repos.
@@ -556,7 +563,26 @@ cmd_prune() {
 
   # Get clean merged-branch names (no '* '/'+ ' markers), excluding protected branches
   # by exact name (is_protected_branch), not a loose substring grep.
-  local merged_raw; merged_raw="$(git --git-dir="$git_dir" branch --merged "$base" --format='%(refname:short)' 2>/dev/null)" || merged_raw=""
+  local base_ref head_ref
+  base_ref="$(git --git-dir="$git_dir" rev-parse --symbolic-full-name --verify "$base")" ||
+    error_exit "GIT_ERROR" "cannot resolve comparison base '$base'" 4
+  head_ref="$(git --git-dir="$git_dir" symbolic-ref -q HEAD)" || head_ref=""
+  local merged_raw; merged_raw="$(git --git-dir="$git_dir" branch --merged "$base" --format='%(refname:short)' 2>/dev/null)" ||
+    error_exit "GIT_ERROR" "cannot list branches merged into '$base'" 4
+
+  # Prune stale worktrees and capture output. Force LC_ALL=C so the verbose output
+  # stays in English — we screen-scrape "Removing" below to count pruned refs, and a
+  # localised git would silently report zero on non-English systems.
+  [[ "$JSON_OUTPUT" != true ]] && info "Pruning stale worktrees..."
+  local prune_output; prune_output="$(LC_ALL=C git --git-dir="$git_dir" worktree prune -v 2>&1)" || true
+  local stale_refs_pruned=0
+  if [[ -n "$prune_output" ]]; then
+    # Count "Removing …" lines in zsh (no print | grep pipeline).
+    local -a prune_lines=("${(@f)prune_output}")
+    stale_refs_pruned=${#${(M)prune_lines:#*Removing*}}
+  fi
+  [[ "$JSON_OUTPUT" != true ]] && [[ -n "$prune_output" ]] && print -r -- "$prune_output"
+
   local merged="" nl=$'\n'
   local branch_line
   while IFS= read -r branch_line; do
@@ -564,6 +590,7 @@ cmd_prune() {
     branch_line="${branch_line#"${branch_line%%[![:space:]]*}"}"
     branch_line="${branch_line%"${branch_line##*[![:space:]]}"}"
     [[ -n "$branch_line" ]] || continue
+    [[ "refs/heads/$branch_line" == "$base_ref" || "refs/heads/$branch_line" == "$head_ref" ]] && continue
     is_protected_branch "$branch_line" && continue
     # $'\n' stays literal inside "${…:+…}", so join with a newline variable.
     merged+="${merged:+$nl}$branch_line"
@@ -768,7 +795,7 @@ cmd_diff() {
 
   # Get stats
   local commits; commits="$(git -C "$wt_path" rev-list --count "$base"..HEAD 2>/dev/null)" || commits="?"
-  local files; files="$(git -C "$wt_path" diff --stat "$base"..HEAD 2>/dev/null | tail -1)" || files=""
+  local files; files="$(git -C "$wt_path" diff --stat "$base"...HEAD 2>/dev/null | tail -1)" || files=""
 
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then
@@ -790,11 +817,11 @@ cmd_diff() {
   print -r -- ""
 
   # Show the diff
-  git -C "$wt_path" diff "$base"..HEAD --stat
+  git -C "$wt_path" diff "$base"...HEAD --stat
 
   print -r -- ""
-  dim "  For full diff: git -C \"$wt_path\" diff $base..HEAD"
-  dim "  For patch:     git -C \"$wt_path\" diff $base..HEAD > changes.patch"
+  dim "  For full diff: git -C \"$wt_path\" diff ${base}...HEAD"
+  dim "  For patch:     git -C \"$wt_path\" diff ${base}...HEAD > changes.patch"
   print -r -- ""
 }
 
@@ -846,6 +873,9 @@ cmd_summary() {
 
   local counts; counts="$(get_ahead_behind "$wt_path" "$base")"
   local ahead="${counts%% *}" behind="${counts##* }"
+  if [[ "$JSON_OUTPUT" == true && ( "$ahead" != <-> || "$behind" != <-> ) ]]; then
+    error_exit "GIT_ERROR" "cannot determine commit counts for '$branch' against '$base'" 4
+  fi
 
   local st; st="$(git -C "$wt_path" status --porcelain 2>/dev/null || true)"
   local change_count=0 staged=0 modified=0 untracked=0
@@ -863,8 +893,8 @@ cmd_summary() {
   # so the totals reuse them rather than running rev-list twice more.
   local ahead_total="$ahead" behind_total="$behind"
 
-  local shortstat; shortstat="$(git -C "$wt_path" diff --shortstat --no-color "$base"..HEAD 2>/dev/null || true)"
-  local diffstat; diffstat="$(git -C "$wt_path" diff --stat --no-color "$base"..HEAD 2>/dev/null || true)"
+  local shortstat; shortstat="$(git -C "$wt_path" diff --shortstat --no-color "$base"...HEAD 2>/dev/null || true)"
+  local diffstat; diffstat="$(git -C "$wt_path" diff --stat --no-color "$base"...HEAD 2>/dev/null || true)"
 
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then

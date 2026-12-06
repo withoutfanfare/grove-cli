@@ -9,6 +9,9 @@ setup() {
   mkdir -p "$BUILD_FIXTURE"
   cp "$GROVE_ROOT/build.sh" "$BUILD_FIXTURE/build.sh"
   cp -R "$GROVE_ROOT/lib" "$BUILD_FIXTURE/lib"
+  mkdir -p "$BUILD_FIXTURE/examples/hooks/_lib"
+  cp "$GROVE_ROOT/examples/hooks/_lib/herd-site.sh" "$BUILD_FIXTURE/examples/hooks/_lib/"
+  cp -R "$GROVE_ROOT/tools" "$BUILD_FIXTURE/tools"
 }
 
 teardown() {
@@ -50,7 +53,7 @@ exit 1
 EOF
   chmod +x "$fake_bin/cat"
 
-  run env PATH="$fake_bin:/usr/bin:/bin" zsh "$BUILD_FIXTURE/build.sh" --output "$artifact"
+  run env PATH="$fake_bin:$GROVE_TEST_BIN:/usr/bin:/bin" zsh "$BUILD_FIXTURE/build.sh" --output "$artifact"
 
   [ "$status" -eq 1 ]
   [ "$(cat "$artifact")" = "known-good" ]

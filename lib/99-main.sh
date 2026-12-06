@@ -15,9 +15,13 @@ usage() {
   print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without creating"
   print -r -- "           ${C_DIM}--interactive, -i${C_RESET}             Guided creation wizard"
   print -r -- "  ${C_GREEN}rm${C_RESET}       ${C_DIM}<repo> [branch]${C_RESET}            Remove worktree"
+  print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without removing"
   print -r -- "  ${C_GREEN}move${C_RESET}     ${C_DIM}<repo> <branch> <new-name>${C_RESET}  Rename/move worktree"
+  print -r -- "  ${C_GREEN}lock${C_RESET}     ${C_DIM}<repo> <branch> [reason]${C_RESET}   Lock a worktree so nothing removes it"
+  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}<repo> <branch>${C_RESET}            Unlock it again"
   print -r -- "  ${C_GREEN}ls${C_RESET}       ${C_DIM}<repo>${C_RESET}                     List worktrees"
   print -r -- "  ${C_GREEN}repos${C_RESET}                               List all repositories"
+  print -r -- "  ${C_GREEN}register${C_RESET} ${C_DIM}<path>${C_RESET}                     Register an existing Git repository"
   print -r -- "  ${C_GREEN}clone${C_RESET}    ${C_DIM}<url> [name] [branch]${C_RESET}      Clone as bare repo"
   print -r -- ""
   print -r -- "${C_BOLD}GIT COMMANDS${C_RESET} ${C_DIM}(auto-detect repo/branch when run from worktree)${C_RESET}"
@@ -32,13 +36,16 @@ usage() {
   print -r -- "  ${C_GREEN}changes${C_RESET}  ${C_DIM}[repo] [branch]${C_RESET}            List uncommitted file changes"
   print -r -- "  ${C_GREEN}prune${C_RESET}    ${C_DIM}<repo>${C_RESET}                     Clean up stale worktrees"
   print -r -- "           ${C_DIM}--all-repos${C_RESET}                  Prune across all repositories"
+  print -r -- "  prune-plan <repo>                 Preview exact merged branch targets"
+  print -r -- "  prune-execute <repo> <plan-file>   Execute only confirmed targets"
+  print -r -- "  removal-check <repo> <branch>     Read-only authoritative removal check"
   print -r -- ""
   print -r -- "${C_BOLD}PARALLEL COMMANDS${C_RESET}"
   print -r -- "  ${C_GREEN}build-all${C_RESET} ${C_DIM}<repo>${C_RESET}                    npm run build on all"
   print -r -- "  ${C_GREEN}exec-all${C_RESET}  ${C_DIM}<repo> <cmd>${C_RESET}              Run command on all"
   print -r -- ""
   print -r -- "${C_BOLD}LARAVEL COMMANDS${C_RESET} ${C_DIM}(auto-detect when run from worktree)${C_RESET}"
-  print -r -- "  ${C_GREEN}fresh${C_RESET}    ${C_DIM}[repo] [branch]${C_RESET}            migrate:fresh + npm ci + build"
+  print -r -- "  ${C_GREEN}fresh${C_RESET}    ${C_DIM}[repo] [branch]${C_RESET}            Refresh dependencies and assets"
   print -r -- "  ${C_GREEN}migrate${C_RESET}  ${C_DIM}[repo] [branch]${C_RESET}            Run artisan migrate"
   print -r -- "  ${C_GREEN}tinker${C_RESET}   ${C_DIM}[repo] [branch]${C_RESET}            Run artisan tinker"
   print -r -- ""
@@ -72,13 +79,13 @@ usage() {
   print -r -- "  ${C_GREEN}upgrade${C_RESET}                             Self-update grove to latest version"
   print -r -- "  ${C_GREEN}report${C_RESET}   ${C_DIM}<repo> [--output <file>]${C_RESET}  Generate markdown status report"
   print -r -- "  ${C_GREEN}cleanup-herd${C_RESET}                        Remove orphaned Herd nginx configs"
-  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}[repo]${C_RESET}                    Remove stale git lock files"
+  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}[repo]${C_RESET}                    Remove stale git lock files (no branch given)"
   print -r -- "  ${C_GREEN}share-deps${C_RESET} ${C_DIM}[enable|disable|status]${C_RESET} Share vendor/node_modules"
   print -r -- ""
   print -r -- "${C_BOLD}SERVICE MANAGEMENT${C_RESET} ${C_DIM}(optional - for Laravel queue/scheduler management)${C_RESET}"
   print -r -- "  ${C_GREEN}services${C_RESET} ${C_DIM}[subcommand]${C_RESET}                  Manage app services"
   print -r -- "           ${C_DIM}status, start, stop, restart, add, remove, apps,${C_RESET}"
-  print -r -- "           ${C_DIM}horizon, logs, doctor${C_RESET}"
+  print -r -- "           ${C_DIM}horizon, logs, doctor, switch${C_RESET}"
   print -r -- ""
   print -r -- "${C_BOLD}FLAGS${C_RESET}"
   print -r -- "  ${C_YELLOW}-q, --quiet${C_RESET}          Suppress informational output"
@@ -86,10 +93,12 @@ usage() {
   print -r -- "  ${C_YELLOW}-i, --interactive${C_RESET}    Launch interactive worktree creation wizard"
   print -r -- "  ${C_YELLOW}--json${C_RESET}               Output in JSON format"
   print -r -- "  ${C_YELLOW}--pretty${C_RESET}             Pretty-print JSON output with colours"
-  print -r -- "  ${C_YELLOW}--dry-run${C_RESET}            Preview actions without executing (grove add)"
+  print -r -- "  ${C_YELLOW}--dry-run${C_RESET}            Preview actions without executing (grove add, rm, clean)"
   print -r -- "  ${C_YELLOW}-t, --template${C_RESET}       Apply template when creating worktree"
+  print -r -- "  ${C_YELLOW}--allow-protected${C_RESET}    Allow removing a protected branch's worktree, nothing else (with rm)"
   print -r -- "  ${C_YELLOW}--delete-branch${C_RESET}      Delete branch when removing worktree"
   print -r -- "  ${C_YELLOW}--path=<path>${C_RESET}        Remove a detached worktree by its folder (with rm)"
+  print -r -- "  ${C_YELLOW}--keep-ignored${C_RESET}       Archive ignored files before removing a worktree"
   print -r -- "  ${C_YELLOW}--drop-db${C_RESET}            Drop database when removing worktree"
   print -r -- "  ${C_YELLOW}--no-backup${C_RESET}          Skip database backup when removing worktree"
   print -r -- "  ${C_YELLOW}--no-cache${C_RESET}           Bypass fetch cache (always fetch fresh)"
@@ -206,9 +215,17 @@ parse_flags() {
     esac
     if (( user_cmd_at > 0 && ${#REMAINING_ARGS[@]} >= user_cmd_at )) && [[ "$1" == -?* ]]; then
       case "$1" in
-        --|--json|--pretty) ;;
-        -q|--quiet|-f|--force|-i|--interactive|--delete-branch|--drop-db|--no-backup|--path=*|\
-        --dry-run|--check|--all-repos|--recovery|--no-cache|--refresh|--template=*|-t|\
+        --json|--pretty)
+          if (( ${#REMAINING_ARGS[@]} > user_cmd_at )); then
+            [[ "$1" == --json ]] && JSON_OUTPUT=true
+            REMAINING_ARGS+=("$1")
+            shift
+            continue
+          fi
+          ;;
+        --) ;;
+        -q|--quiet|-f|--force|--allow-protected|-i|--interactive|--delete-branch|--drop-db|--no-backup|--path=*|\
+        --dry-run|--check|--all-repos|--recovery|--no-cache|--refresh|--template=*|--template|-t|\
         --dir|--dir=*|--as|--as=*|-v|--version|-h|--help)
           setup_colors
           die "'$1' after the command is ambiguous (it is also a grove flag). Put the command after '--': grove ${REMAINING_ARGS[1]} … -- <command>"
@@ -223,9 +240,11 @@ parse_flags() {
     case "$1" in
       -q|--quiet) QUIET=true ;;
       -f|--force) FORCE=true ;;
+      --allow-protected) ALLOW_PROTECTED=true ;;
       -i|--interactive) INTERACTIVE=true ;;
       --json) JSON_OUTPUT=true ;;
       --delete-branch) DELETE_BRANCH=true ;;
+      --keep-ignored) KEEP_IGNORED=true ;;
       --drop-db) DROP_DB=true ;;
       --path=*) RM_PATH="${1#--path=}" ;;
       --no-backup) NO_BACKUP=true ;;
@@ -243,11 +262,11 @@ parse_flags() {
           die "Template name cannot be empty"
         fi
         ;;
-      -t)
+      -t|--template)
         shift
         if [[ -z "${1:-}" || "$1" == -* ]]; then
           setup_colors
-          die "Template name required after -t flag"
+          die "Template name required after the template flag"
         fi
         GROVE_TEMPLATE="$1"
         ;;
@@ -302,7 +321,15 @@ parse_flags() {
         done
         break
         ;;
-      -*) setup_colors; die "Unknown flag: $1" ;;
+      -*)
+        local arg
+        for arg in "$@"; do
+          [[ "$arg" == -- ]] && break
+          [[ "$arg" == --json ]] && JSON_OUTPUT=true
+        done
+        setup_colors
+        die "Unknown flag: $1"
+        ;;
       *) REMAINING_ARGS+=("$1") ;;
     esac
     shift
@@ -334,6 +361,20 @@ main() {
   local cmd="${1:-}"
   shift || true
 
+  # Only these commands can preview. Any other would ignore the flag and act
+  # for real, so refuse it rather than let a "preview" change things.
+  if [[ "$DRY_RUN" == true ]]; then
+    case "$cmd" in
+      add|rm|clean|help|"") ;;
+      *) die "--dry-run is not supported by 'grove $cmd' (only add, rm and clean)" ;;
+    esac
+  fi
+
+  if [[ "$KEEP_IGNORED" == true ]]; then
+    [[ "$cmd" == rm || "$cmd" == removal-check ]] || die "--keep-ignored applies only to rm and removal-check"
+    [[ "$FORCE" != true ]] || die "--keep-ignored cannot be combined with force"
+  fi
+
   # Handle interactive mode for add command
   if [[ "$INTERACTIVE" == true ]]; then
     if [[ -z "$cmd" || "$cmd" == "add" ]]; then
@@ -352,6 +393,7 @@ main() {
     pull)         cmd_pull "$@" ;;
     pull-all)     cmd_pull_all "$@" ;;
     sync)         cmd_sync "$@" ;;
+    register)     cmd_register "$@" ;;
     clone)        cmd_clone "$@" ;;
     code)         cmd_code "$@" ;;
     open)         cmd_open "$@" ;;
@@ -362,7 +404,8 @@ main() {
     templates)    cmd_templates "$@" ;;
     doctor)       cmd_doctor "$@" ;;
     cleanup-herd) cmd_cleanup_herd "$@" ;;
-    unlock)       cmd_unlock "$@" ;;
+    lock)         cmd_lock "$@" ;;
+    unlock)       if (( $# >= 2 )); then cmd_unlock_worktree "$@"; else cmd_unlock "$@"; fi ;;
     fresh)        cmd_fresh "$@" ;;
     migrate)      cmd_migrate "$@" ;;
     restructure)  cmd_restructure "$@" ;;
@@ -387,6 +430,9 @@ main() {
     dashboard)    cmd_dashboard "$@" ;;
     setup)        cmd_setup "$@" ;;
     config)       cmd_config "$@" ;;
+    prune-plan)   cmd_prune_plan "$@" ;;
+    prune-execute) cmd_prune_execute "$@" ;;
+    removal-check) cmd_removal_check "$@" ;;
     group)        cmd_group "$@" ;;
     share-deps)   cmd_share_deps "$@" ;;
     services)     cmd_services "$@" ;;

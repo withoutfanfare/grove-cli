@@ -68,6 +68,7 @@ make_repo_worktree() {
       git -C "$wt" commit -q --allow-empty -m old
     mkdir -p "$wt/node_modules/pkg"
     printf 'x%.0s' {1..2000} > "$wt/node_modules/pkg/file.js"
+    touch -t 200001010000 "$wt" "$(git -C "$wt" rev-parse --git-path index)"
   fi
 }
 
@@ -111,6 +112,29 @@ make_repo_worktree() {
   # Dry-run must not prompt for confirmation.
   [[ "$output" != *"Delete node_modules/vendor"* ]]
   [ -d "$nm" ]
+}
+
+@test "grove clean single repo previews and requires confirmation" {
+  make_repo_worktree alpha feature/x alpha-wt old
+  run_grove clean alpha
+  [ "$status" -eq 0 ]
+  [ -d "$HERD_ROOT/alpha-wt/node_modules" ]
+}
+
+@test "grove clean preserves dependencies when worktree has current changes" {
+  make_repo_worktree alpha feature/x alpha-wt old
+  printf 'new work\n' > "$HERD_ROOT/alpha-wt/new-work"
+  run_grove clean alpha --force
+  [ "$status" -eq 0 ]
+  [ -d "$HERD_ROOT/alpha-wt/node_modules" ]
+}
+
+@test "grove clean does not treat a newly created worktree as an old commit" {
+  make_repo_worktree alpha feature/x alpha-wt old
+  touch "$HERD_ROOT/alpha-wt"
+  run_grove clean alpha --force
+  [ "$status" -eq 0 ]
+  [ -d "$HERD_ROOT/alpha-wt/node_modules" ]
 }
 
 # ============================================================================
@@ -236,10 +260,34 @@ assert data[0]["url"] == "https://alpha.test/a|b", data
   [[ "$output" != *"forged"* ]]
 }
 
-# ============================================================================
-# Skipped: cases requiring Herd / MySQL
-# ============================================================================
+@test "info reports database existence from the read-only schema lookup" {
+  make_repo_worktree alpha feature/test alpha-wt
+  local wt="$HERD_ROOT/alpha-wt"
+  printf '%s\n' alpha__fixture > "$(git -C "$wt" rev-parse --git-path grove-database)"
+  mkdir "$TEST_TEMP_DIR/mysql-bin"
+  cat > "$TEST_TEMP_DIR/mysql-bin/mysql" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *"SELECT 1 FROM information_schema.schemata WHERE schema_name='alpha__fixture'") printf '1\n' ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod +x "$TEST_TEMP_DIR/mysql-bin/mysql"
+  PATH="$TEST_TEMP_DIR/mysql-bin:$PATH" GROVE_INFO_FAST=false run_grove info alpha feature/test --json
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["database"]["exists"] is True'
+}
 
-@test "grove info --json database.exists (requires MySQL) - skipped" {
-  skip "Requires a live MySQL server and Herd-provisioned database"
+@test "recent uses nested source edits when the worktree folder timestamp is old" {
+  make_repo_worktree "alpha" "feature/x" "alpha-wt"
+  local wt="$HERD_ROOT/alpha-wt"
+  mkdir "$wt/src"
+  printf 'source\n' > "$wt/src/a.txt"
+  git -C "$wt" add src/a.txt
+  git -C "$wt" commit -qm source
+  touch -t 200001010000 "$wt"
+  printf 'updated\n' >> "$wt/src/a.txt"
+  run_grove recent --json
+  [ "$status" -eq 0 ]
+  python3 -c 'import json,os,sys; assert json.loads(sys.argv[1])[0]["accessed_at"] == int(os.stat(sys.argv[2]).st_mtime)' "$output" "$wt/src/a.txt"
 }

@@ -1,9 +1,10 @@
 #!/usr/bin/env zsh
 set -euo pipefail
 
-readonly VERSION="4.1.0"
+readonly VERSION="4.2.1"
 
 # Defaults (can be overridden by config file or env vars)
+readonly _GROVE_ENV_HERD_ROOT="${HERD_ROOT:-}"
 HERD_ROOT="${HERD_ROOT:-$HOME/Herd}"
 HERD_CONFIG="${HERD_CONFIG:-$HOME/Library/Application Support/Herd/config}"
 DEFAULT_BASE="${GROVE_BASE_DEFAULT:-origin/staging}"
@@ -43,10 +44,12 @@ GROVE_DIR=""
 # Global flags
 QUIET=false
 FORCE=false
+ALLOW_PROTECTED=false
 JSON_OUTPUT=false
 PRETTY_JSON=false
 DRY_RUN=false
 DELETE_BRANCH=false
+KEEP_IGNORED=false
 RM_PATH=""
 DROP_DB=false
 NO_BACKUP=false
@@ -171,7 +174,7 @@ _read_config_pairs() {
   local handler="$2"
   [[ -f "$file" ]] || return 0
 
-  local key value quote char parsed escaped
+  local key value quote char parsed
   while IFS='=' read -r key value || [[ -n "$key" ]]; do
     # Skip lines with null bytes (potential injection attempt)
     [[ "$key" == *$'\0'* || "$value" == *$'\0'* ]] && continue
@@ -193,30 +196,28 @@ _read_config_pairs() {
         quote="${value:0:1}"
         value="${value:1}"
         parsed=""
-        escaped=false
         # ponytail: config values are short; use an indexed parser if long
         # quoted values ever become supported input.
         while [[ -n "$value" ]]; do
           char="${value:0:1}"
           value="${value:1}"
-          if [[ "$char" == "$quote" && "$escaped" != "true" ]]; then
+          if [[ "$char" == "$quote" ]]; then
             break
           fi
-          parsed+="$char"
-          if [[ "$char" == \\ && "$escaped" != "true" ]]; then
-            escaped=true
-          else
-            escaped=false
+          if [[ "$char" == \\ && ( "${value:0:1}" == "$quote" || "${value:0:1}" == \\ ) ]]; then
+            char="${value:0:1}"
+            value="${value:1}"
           fi
+          parsed+="$char"
         done
         value="$parsed"
         ;;
       *)
         # Strip only whitespace-prefixed comments; pass#word remains literal.
         [[ "$value" == *[[:space:]]#* ]] && value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
         ;;
     esac
-    value="${value%"${value##*[![:space:]]}"}"
 
     # Expand $HOME and a leading ~ for path-typed keys only, so path values like
     # HERD_ROOT=$HOME/Herd or ~/Herd work (the parser does not source the file, so
@@ -239,7 +240,7 @@ load_config() {
   _apply_global_config() {
     local key="$1" value="$2"
     case "$key" in
-      HERD_ROOT) HERD_ROOT="$value" ;;
+      HERD_ROOT) [[ -n "${_GROVE_ENV_HERD_ROOT:-}" ]] || HERD_ROOT="$value" ;;
       HERD_CONFIG) HERD_CONFIG="$value" ;;
       DEFAULT_BASE) DEFAULT_BASE="$value" ;;
       DEFAULT_EDITOR) DEFAULT_EDITOR="$value" ;;
@@ -404,11 +405,15 @@ dim()  { [[ "$QUIET" == true ]] || print -r -- "${C_DIM}$*${C_RESET}" >&2; }
 
 # Output structured error JSON and exit
 # Usage: die_json "ERROR_CODE" "Human readable message" [exit_code]
-# Error codes: INVALID_INPUT, INVALID_BRANCH, INVALID_REPO (exit 2)
-#              REPO_NOT_FOUND, BRANCH_NOT_FOUND, WORKTREE_NOT_FOUND (exit 3)
-#              GIT_ERROR, WORKTREE_EXISTS, PROTECTED_BRANCH (exit 4)
-#              DB_ERROR, HOOK_FAILED, IO_ERROR (exit 5)
+# Error codes: ERROR (exit 1) - generic, from die() in --json mode
+#              INVALID_INPUT, INVALID_BRANCH, INVALID_REPO (exit 2)
+#              REPO_NOT_FOUND, BRANCH_NOT_FOUND, WORKTREE_NOT_FOUND, REPO_EXISTS (exit 3)
+#              GIT_ERROR, WORKTREE_EXISTS, PROTECTED_BRANCH, SITE_IN_USE, DATABASE_IN_USE (exit 4)
+#              HOOK_FAILED, IO_ERROR, COMMAND_FAILED, DATABASE_UNKNOWN, DATABASE_UNSAFE (exit 5)
 #              REMOVAL_BLOCKED (exit 6) - the removal gate found unsaved work or a live session
+#              WORKTREE_LOCKED (exit 6) - the worktree is locked (grove lock); unlock it first
+#              WORKTREE_IN_USE (exit 6) - the primary checkout, or the worktree the live site uses
+#              (grove fetch exits 1 with GIT_ERROR when the fetch fails)
 die_json() {
   local code="$1"
   local message="$2"
@@ -476,6 +481,9 @@ notify() {
 # Restart Herd service with nginx reload
 # Uses AppleScript to gracefully restart Herd with delays for stability
 restart_herd_service() {
+  # Automated callers may prepare a worktree without disrupting running sites.
+  [[ "${GROVE_SKIP_HERD:-}" == "true" ]] && return 0
+
   # Only run if herd is installed
   command -v herd >/dev/null 2>&1 || return 0
 
@@ -833,6 +841,10 @@ validate_name() {
     error_exit "$error_code" "Invalid $type name: '$input' (only alphanumeric, dash, underscore, slash, dot allowed)" 2
   fi
 
+  if [[ "$type" == repository && "$input" == */* ]]; then
+    error_exit "$error_code" "Invalid repository name: slashes are not allowed" 2
+  fi
+
   # Block empty segments in paths
   if [[ "$input" =~ // || "$input" =~ /$ ]]; then
     error_exit "$error_code" "Invalid $type name: '$input' (malformed path)" 2
@@ -991,6 +1003,18 @@ validate_max_parallel() {
 
 # 03-paths.sh - Path resolution, worktree detection, URL generation
 
+# Return the live-site link selecting this worktree, if any (including relative links).
+worktree_current_link_for() {
+  local wt_path="$1" site_link
+  for site_link in "$HERD_ROOT"/*-current(N@); do
+    if [[ "${site_link:A}" == "${wt_path:A}" ]]; then
+      print -r -- "$site_link"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # slugify_string — Shared slug transform (sets REPLY)
 #
 # Lowercase, replace every run of non-[a-z0-9] with a single dash, then trim
@@ -1013,7 +1037,7 @@ slugify_branch() {
   slugify_string "$1"
 }
 
-# site_name_for — Generate an SSL-safe site label for a worktree domain.
+# Previous releases used this label. It is still needed to recognise their folders.
 #
 # The label is used BOTH as the worktree folder name AND as the host label in
 # the Herd URL: [<subdomain>.]<label>.test. It must therefore be short enough
@@ -1022,7 +1046,7 @@ slugify_branch() {
 # unconfirmed (reportedly ~60, and it is unclear whether ".test" counts), so we
 # default conservatively and keep a safety buffer. The budget subtracts every
 # part of the hostname that is NOT the label.
-site_name_for() {
+legacy_site_name_for() {
   local repo="$1"
   local branch="$2"
 
@@ -1078,6 +1102,27 @@ site_name_for() {
   print -r -- "${truncated}-${hash_suffix}"
 }
 
+# Hash the original names before slugification, including their boundary.
+worktree_identity_hash() {
+  local digest
+  digest="$(printf '%s\0%s' "$1" "$2" | shasum -a 256)" || return 1
+  [[ "${digest%% *}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  print -r -- "${digest:0:12}"
+}
+
+site_name_for() {
+  local repo="$1" branch="$2" label="${4:-$2}" hash
+  local budget=$(( ${GROVE_MAX_HOSTNAME:-60} - 9 ))
+  [[ -z "${GROVE_URL_SUBDOMAIN:-}" ]] || (( budget -= ${#GROVE_URL_SUBDOMAIN} + 1 ))
+  budget="${3:-$budget}"
+  (( budget >= 14 )) || { print -u2 -- "Hostname budget is too small for a unique site label"; return 1; }
+  (( budget > 63 )) && budget=63
+  hash="$(worktree_identity_hash "$repo" "$branch")" || return 1
+  slugify_string "$repo-$label"
+  local prefix="${REPLY:0:$((budget - 13))}"
+  print -r -- "${${prefix%-}:-w}-$hash"
+}
+
 # extract_feature_name — Return last path segment of a branch name
 extract_feature_name() {
   local branch="$1"
@@ -1097,25 +1142,39 @@ check_branch_directory_match() {
   local actual_branch="$2"
   local repo="$3"
 
-  # Skip bare repo and main worktree (e.g., scooda for staging), and detached
-  # worktrees: they have no branch, so no directory name can "match" one.
-  local folder="${wt_path:t}"
-  if [[ "$folder" != *"--"* || "$actual_branch" == "$GROVE_DETACHED_BRANCH" || -z "$actual_branch" ]]; then
-    print -r -- "skip"
-    return 0
-  fi
-
-  # Extract the slug from directory name (part after repo--)
-  local dir_slug="${folder#*--}"
-
-  # Slugify the actual branch
-  slugify_branch "$actual_branch"
-  local branch_slug="$REPLY"
-
-  if [[ "$dir_slug" != "$branch_slug" ]]; then
-    print -r -- "mismatch|$branch_slug"
+  local folder="${wt_path:t}" parent="${wt_path:h}" expected
+  if [[ -z "$actual_branch" || "$actual_branch" == "${GROVE_DETACHED_BRANCH:-(detached)}" ]]; then
+    print -r -- skip
+  elif [[ "${parent:t}" == "${repo}-worktrees" ]]; then
+    local hash; hash="$(worktree_identity_hash "$repo" "$actual_branch")" || return 1
+    if [[ "$folder" == *-"$hash" || "$folder" == "$(legacy_site_name_for "$repo" "$actual_branch")" ]]; then
+      print -r -- ok
+    else
+      # An explicit move preserves the per-worktree database record and its identity hash.
+      local sidecar
+      if [[ -d "$wt_path" ]] && sidecar="$(worktree_database_file "$wt_path")" &&
+          [[ -f "$sidecar" && ! -L "$sidecar" && "$(<"$sidecar")" == *"__$hash" ]]; then
+        print -r -- ok
+        return 0
+      fi
+      # A custom folder (--dir, or a repo with no per-worktree database) is still on the
+      # branch it was made for when its own HEAD log records no branch switch.
+      # shortcut: an empty or expired HEAD log (90 days idle) proves nothing, so it still warns.
+      local head_log
+      if [[ -d "$wt_path" ]] &&
+          head_log="$(git -C "$wt_path" reflog show --format=%gs HEAD 2>/dev/null)" &&
+          [[ -n "$head_log" && "$head_log" != *"checkout: moving from "* ]]; then
+        print -r -- ok
+        return 0
+      fi
+      expected="$(site_name_for "$repo" "$actual_branch")" || return 1
+      print -r -- "mismatch|$expected"
+    fi
+  elif [[ "$folder" == "${repo}--"* ]]; then
+    slugify_branch "$actual_branch"
+    [[ "$folder" == "${repo}--$REPLY" ]] && print -r -- ok || print -r -- "mismatch|${repo}--$REPLY"
   else
-    print -r -- "ok"
+    print -r -- skip
   fi
 }
 
@@ -1196,6 +1255,32 @@ resolve_detached_worktree_path() {
   return 1
 }
 
+# worktree_lock_reason — Succeed when Git has the worktree locked; REPLY holds the reason
+#
+# The lock is Git's own (`git worktree lock`), so `grove lock`, Git, Codex and
+# other worktree tools all see the same thing. Read from the repository, not the
+# folder, so a locked worktree whose folder is offline still reads as locked.
+worktree_lock_reason() {
+  local git_dir="$1" target="${2:A}" line wt=""
+  REPLY=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt="${line#worktree }" ;;
+      locked|"locked "*)
+        if [[ "${wt:A}" == "$target" ]]; then
+          REPLY="${${line#locked}# }"
+          # Git quotes a reason holding quotes or backslashes ("{\"owner\":…}"); show it plainly.
+          if [[ "$REPLY" == \"*\" ]]; then
+            REPLY="${${REPLY:1:-1}//\\\"/\"}"
+            REPLY="${REPLY//\\\\/\\}"
+          fi
+          return 0
+        fi ;;
+    esac
+  done < <(git --git-dir="$git_dir" worktree list --porcelain 2>/dev/null)
+  return 1
+}
+
 # detect_current_worktree — Auto-detect repo and branch from cwd (sets DETECTED_REPO/BRANCH)
 detect_current_worktree() {
   DETECTED_REPO=""
@@ -1207,8 +1292,21 @@ detect_current_worktree() {
   # Get the worktree root
   local wt_root; wt_root="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
 
+  # Registered checkouts can live outside HERD_ROOT. Compare Git directories
+  # before attempting to infer a repository name from the folder layout.
+  local common registered
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  for registered in "$HERD_ROOT"/*.git(N@); do
+    if [[ "${registered:A}" == "${common:A}" ]]; then
+      DETECTED_REPO="${${registered:t}%.git}"
+      DETECTED_BRANCH="$(git branch --show-current 2>/dev/null)" || return 1
+      [[ -n "$DETECTED_BRANCH" ]]
+      return $?
+    fi
+  done
+
   # Check if the worktree is under HERD_ROOT
-  [[ "$wt_root" == "$HERD_ROOT"/* ]] || return 1
+  [[ "${wt_root:A}" == "${HERD_ROOT:A}"/* ]] || return 1
 
   # Get the folder name and parent
   local folder="${wt_root:t}"
@@ -1239,7 +1337,7 @@ detect_current_worktree() {
 
   # Get the current branch
   DETECTED_BRANCH="$(git branch --show-current 2>/dev/null)" || return 1
-  [[ -n "$DETECTED_BRANCH" ]] || return 1
+  [[ -n "$DETECTED_BRANCH" || "${1:-}" == --allow-detached ]] || return 1
 
   return 0
 }
@@ -1288,7 +1386,7 @@ git_dir_for() {
 worktree_path_for() {
   local repo="$1"
   local branch="$2"
-  local site_name; site_name="$(site_name_for "$repo" "$branch")"
+  local site_name; site_name="$(site_name_for "$repo" "$branch" "" "${3:-}")" || return 1
   print -r -- "$HERD_ROOT/${repo}-worktrees/${site_name}"
 }
 
@@ -1296,7 +1394,7 @@ worktree_path_for() {
 url_for() {
   local repo="$1"
   local branch="$2"
-  local site_name; site_name="$(site_name_for "$repo" "$branch")"
+  local site_name; site_name="$(site_name_for "$repo" "$branch" "" "${3:-}")" || return 1
 
   # Build URL: [subdomain.]site-name.test
   # Site name is the folder name under {repo}-worktrees/
@@ -1335,7 +1433,7 @@ resolve_recent_shortcut() {
   while IFS= read -r line; do
     if [[ -z "$line" ]]; then
       if [[ -n "$wt_path" && -n "$branch" && "$wt_path" != *.git && -d "$wt_path" ]]; then
-        mtime="$(file_mtime "$wt_path" || echo 0)"
+        mtime="$(worktree_activity_time "$wt_path" || echo 0)"
         entries+=("$mtime|$branch")
       fi
       wt_path=""
@@ -1348,7 +1446,7 @@ resolve_recent_shortcut() {
 
   # Handle last entry
   if [[ -n "$wt_path" && -n "$branch" && "$wt_path" != *.git && -d "$wt_path" ]]; then
-    mtime="$(file_mtime "$wt_path" || echo 0)"
+    mtime="$(worktree_activity_time "$wt_path" || echo 0)"
     entries+=("$mtime|$branch")
   fi
 
@@ -1621,6 +1719,7 @@ clear_fetch_cache() {
 clear_git_cache() {
   _GROVE_GIT_CACHE=()
   _GROVE_STATUS_CACHE=()
+  _GROVE_STATUS_UNREADABLE=()
   _GROVE_STATUS_BASE=""
   _GROVE_STATUS_BASE_OK=false
 }
@@ -1664,6 +1763,39 @@ iterate_worktrees() {
   fi
 }
 
+# git_status_bounded — `git status` for a worktree, time-boxed
+#
+# Files offloaded to iCloud can stall `git status` for minutes. perl's alarm
+# survives exec, so git is killed when it fires (macOS has no `timeout`).
+# A worktree the status collection already failed on is refused at once, so
+# the per-worktree fallbacks do not each wait out the limit again.
+#
+# Arguments:
+#   $1  - worktree path
+#   $2+ - arguments for `git status`
+typeset -gA _GROVE_STATUS_UNREADABLE=()
+git_status_bounded() {
+  local wt_path="$1"; shift
+  [[ -z "${_GROVE_STATUS_UNREADABLE[$wt_path]:-}" ]] || return 1
+  local limit="${GROVE_STATUS_TIMEOUT:-10}"
+  [[ "$limit" == <1-> ]] || limit=10   # alarm treats anything else as "no limit"
+  # shortcut: no time limit when perl, timeout and gtimeout are all missing; refuse instead if such hosts start hanging
+  local -a bound=()
+  local tool
+  if command -v perl >/dev/null 2>&1; then
+    bound=(perl -e 'alarm shift; exec @ARGV or exit 127' "$limit")
+  else
+    for tool in timeout gtimeout; do
+      command -v "$tool" >/dev/null 2>&1 || continue
+      bound=("$tool" "$limit")
+      break
+    done
+  fi
+  # Size and modified time only: reading content would download every offloaded file.
+  "${bound[@]}" git --no-optional-locks \
+    -c core.checkStat=minimal -c core.trustctime=false -C "$wt_path" status "$@"
+}
+
 # _worktree_status_record — Gather one worktree's status in three git calls
 #
 # Arguments:
@@ -1679,7 +1811,7 @@ iterate_worktrees() {
 _worktree_status_record() {
   local wt_path="$1" base="$2"
   local out
-  out="$(git -C "$wt_path" status --porcelain=v2 --branch 2>/dev/null)" || return 1
+  out="$(git_status_bounded "$wt_path" --porcelain=v2 --branch 2>/dev/null)" || return 1
 
   # porcelain v2 headers carry the SHA and, only when an upstream is set and
   # resolves, "# branch.ab +A -B". No header means ahead/behind are unknown,
@@ -1702,8 +1834,8 @@ _worktree_status_record() {
       *) changes+=1 ;;
     esac
   done
-  [[ "$ahead" == "$GROVE_UNKNOWN" || "$ahead" =~ ^[0-9]+$ ]] || ahead=0
-  [[ "$behind" == "$GROVE_UNKNOWN" || "$behind" =~ ^[0-9]+$ ]] || behind=0
+  [[ "$ahead" == "$GROVE_UNKNOWN" || "$ahead" =~ ^[0-9]+$ ]] || ahead="$GROVE_UNKNOWN"
+  [[ "$behind" == "$GROVE_UNKNOWN" || "$behind" =~ ^[0-9]+$ ]] || behind="$GROVE_UNKNOWN"
 
   local dirty=clean
   (( changes > 0 )) && dirty=dirty
@@ -1714,8 +1846,8 @@ _worktree_status_record() {
 
   local base_behind="$GROVE_UNKNOWN"
   if [[ -n "$base" ]]; then
-    base_behind="$(git -C "$wt_path" rev-list --count "HEAD..$base" 2>/dev/null)" || base_behind=0
-    [[ "$base_behind" =~ ^[0-9]+$ ]] || base_behind=0
+    base_behind="$(git -C "$wt_path" rev-list --count "HEAD..$base" 2>/dev/null)" || base_behind="$GROVE_UNKNOWN"
+    [[ "$base_behind" =~ ^[0-9]+$ ]] || base_behind="$GROVE_UNKNOWN"
   fi
 
   REPLY="$sha|$dirty|$ahead|$behind|$timestamp|$changes|$untracked|$base_behind"
@@ -1774,7 +1906,11 @@ collect_worktree_statuses() {
   local _cws_i=0 _cws_path=""
   for _cws_path in "${_cws_paths[@]}"; do
     _cws_i=$(( _cws_i + 1 ))
-    [[ -n "${_cws_values[$_cws_i]}" ]] && _GROVE_STATUS_CACHE[$_cws_path]="${_cws_values[$_cws_i]}"
+    if [[ -n "${_cws_values[$_cws_i]}" ]]; then _GROVE_STATUS_CACHE[$_cws_path]="${_cws_values[$_cws_i]}"
+    elif [[ -e "$_cws_path/.git" ]]; then
+      _GROVE_STATUS_UNREADABLE[$_cws_path]=1
+      [[ "$JSON_OUTPUT" == true ]] || warn "Could not read git status in $_cws_path within the limit; raise GROVE_STATUS_TIMEOUT or run 'git status' there once"
+    fi
   done
 
   return 0
@@ -1862,6 +1998,8 @@ ensure_worktree_config() {
 ensure_fetch_refspec() {
   local git_dir="$1"
   local has_wildcard=false
+
+  git --git-dir="$git_dir" remote get-url origin >/dev/null 2>&1 || return 0
 
   # Check if wildcard refspec exists
   while IFS= read -r refspec; do
@@ -1964,13 +2102,13 @@ get_ahead_behind() {
     return 0
   fi
 
-  local counts; counts="$(git -C "$wt_path" rev-list --left-right --count HEAD..."$base" 2>/dev/null)" || counts="0	0"
+  local counts; counts="$(git -C "$wt_path" rev-list --left-right --count HEAD..."$base" 2>/dev/null)" || counts="$GROVE_UNKNOWN"
   ahead="${counts%%	*}"
   behind="${counts##*	}"
 
   # Coerce to integers; malformed rev-list output falls back to 0
-  [[ "$ahead" =~ ^[0-9]+$ ]] || ahead=0
-  [[ "$behind" =~ ^[0-9]+$ ]] || behind=0
+  [[ "$ahead" =~ ^[0-9]+$ ]] || ahead="$GROVE_UNKNOWN"
+  [[ "$behind" =~ ^[0-9]+$ ]] || behind="$GROVE_UNKNOWN"
 
   print -r -- "$ahead $behind"
 }
@@ -2003,9 +2141,8 @@ worktree_base_sidecar_path() {
 #
 # Resolution order:
 #   1. the per-worktree grove-base sidecar (authoritative);
-#   2. the legacy grove.base config, so worktrees created before the sidecar
-#      existed keep working (retained for at least one release);
-#   3. the supplied fallback, else DEFAULT_BASE.
+#   2. the supplied fallback, else DEFAULT_BASE. Legacy grove.base is shared
+#      between linked worktrees and cannot identify any one worktree's base.
 worktree_base_for() {
   local wt_path="$1"
   local fallback="${2:-$DEFAULT_BASE}"
@@ -2018,7 +2155,6 @@ worktree_base_for() {
     base="$(tr -d '[:space:]' < "$sidecar" 2>/dev/null || true)"
   fi
 
-  [[ -n "$base" ]] || base="$(git -C "$wt_path" config --local --get grove.base 2>/dev/null || true)"
   [[ -n "$base" ]] || base="$fallback"
 
   print -r -- "$base"
@@ -2026,12 +2162,8 @@ worktree_base_for() {
 
 # set_worktree_base — Save a worktree's base ref in its own sidecar
 #
-# Writes the per-worktree sidecar (authoritative) and, for one release, the
-# legacy grove.base config as well. The legacy write is deliberate: an older
-# grove binary that only knows about grove.base would otherwise fall back to
-# DEFAULT_BASE, which is a quieter and more misleading failure than reading a
-# stale value. Readers always prefer the sidecar, so the two cannot disagree in
-# this version.
+# Writes only the per-worktree sidecar. The common repository config cannot
+# safely carry a worktree-specific value, even for older binaries.
 set_worktree_base() {
   local wt_path="$1"
   local base="$2"
@@ -2054,11 +2186,6 @@ set_worktree_base() {
     fi
   fi
 
-  # Legacy compatibility. Non-fatal: the sidecar above is what this version
-  # reads, so a failure here only affects an older grove.
-  if ! git -C "$wt_path" config --local grove.base "$base" 2>/dev/null; then
-    dim "  Could not update the legacy grove.base config for $wt_path"
-  fi
   return 0
 }
 
@@ -2166,8 +2293,26 @@ is_branch_merged() {
   # Check if the base branch contains this commit
   if git -C "$wt_path" merge-base --is-ancestor HEAD "$base" 2>/dev/null; then
     return 0
+  else
+    local result=$?
+    (( result == 1 )) && return 1
+    return 2
   fi
-  return 1
+}
+
+# Include nested source edits without walking ignored build or dependency directories.
+worktree_activity_time() {
+  local root="$1" newest file
+  local -a stamp files
+  newest="$(file_mtime "$root")" || return 1
+  zmodload zsh/stat || return 1
+  files=("${(@0)$(git -C "$root" ls-files --cached --others --exclude-standard -z)}") || return 1
+  for file in "${files[@]}"; do
+    [[ -n "$file" ]] || continue
+    zstat -L -A stamp +mtime -- "$root/$file" 2>/dev/null || continue
+    (( stamp[1] > newest )) && newest=$stamp[1]
+  done
+  print -r -- "$newest"
 }
 
 # get_last_accessed_iso — Return filesystem mtime as ISO 8601 timestamp
@@ -2175,7 +2320,7 @@ get_last_accessed_iso() {
   local wt_path="$1"
   local mtime
 
-  mtime="$(file_mtime "$wt_path")" || mtime=""
+  mtime="$(worktree_activity_time "$wt_path")" || mtime=""
 
   if [[ -z "$mtime" || ! "$mtime" =~ ^[0-9]+$ ]]; then
     print -r -- ""
@@ -2217,10 +2362,10 @@ get_commits_behind() {
     return 0
   fi
 
-  behind="$(git -C "$wt_path" rev-list --count HEAD.."$base" 2>/dev/null)" || behind=0
+  behind="$(git -C "$wt_path" rev-list --count HEAD.."$base" 2>/dev/null)" || behind="$GROVE_UNKNOWN"
 
   # Coerce to integer before arithmetic/JSON use
-  [[ "$behind" =~ ^[0-9]+$ ]] || behind=0
+  [[ "$behind" =~ ^[0-9]+$ ]] || behind="$GROVE_UNKNOWN"
 
   print -r -- "$behind"
 }
@@ -2232,10 +2377,9 @@ is_branch_stale() {
 
   behind="$(get_commits_behind "$wt_path" "$base")"
 
-  # Unresolvable base ("?") means staleness is unknown — report not-stale rather
-  # than feeding the sentinel into arithmetic.
+  # Failed comparisons remain unknown rather than becoming a healthy result.
   if [[ ! "$behind" =~ ^[0-9]+$ ]]; then
-    print -r -- "false"
+    print -r -- "null"
     return 0
   fi
 
@@ -2246,7 +2390,7 @@ is_branch_stale() {
   fi
 }
 
-# collect_worktrees — Populate a named array with "path|branch" entries for all worktrees
+# collect_worktrees — Populate a named array with NUL-separated path and branch entries for all worktrees
 collect_worktrees() {
   local git_dir="$1"
   local _cw_target="$2"
@@ -2259,8 +2403,10 @@ collect_worktrees() {
 
   eval "${_cw_target}=()"
 
-  # Callback that appends "path|branch" to the target array
-  _collect_wt_cb() { eval "${_cw_target}+=(\"\$1|\$2\")"; }
+  _collect_wt_cb() {
+    local record="$1"$'\0'"$2"
+    eval "${_cw_target}+=(\"\$record\")"
+  }
 
   iterate_worktrees "$git_dir" _collect_wt_cb
 }
@@ -2278,8 +2424,8 @@ check_worktree_mismatches() {
 
   local wt_entry wt_path branch match_result expected_slug
   for wt_entry in "${_cwm_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
 
     match_result="$(check_branch_directory_match "$wt_path" "$branch" "$repo")"
     if [[ "$match_result" == mismatch\|* ]]; then
@@ -2294,6 +2440,50 @@ check_worktree_mismatches() {
 
   typeset -g GROVE_MISMATCH_COUNT=$mismatch_count
   return 0
+}
+
+# Shared by the standalone hooks and the compiled CLI. A site's name alone
+# cannot prove who owns its certificate. Its Herd link must select this folder.
+grove_herd_site() {
+  python3 -I - "$1" "$2" "$3" "${HERD_CONFIG:-$HOME/Library/Application Support/Herd/config}" "${HERD_ROOT:-$HOME/Herd}" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+mode, name, folder, config, root = sys.argv[1:]
+if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*", name):
+    sys.exit("Invalid Herd site name")
+if not os.path.isabs(folder):
+    sys.exit("An absolute worktree path is required")
+valet = Path(config) / "valet"
+sites = valet / "Sites"
+link = sites / name
+def exists(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+if exists(link):
+    if mode != "owned" and not Path(folder).is_dir():
+        sys.exit(f"Herd site '{name}' already has a link")
+    if not link.is_symlink() or link.resolve() != Path(folder).resolve():
+        sys.exit(f"Herd site '{name}' belongs to another path")
+elif mode == "owned":
+    sys.exit(f"No Herd link proves ownership of '{name}'")
+else:
+    domain = name + ".test"
+    files = [valet / "Nginx" / domain, Path(root) / name]
+    files += [valet / "Certificates" / (domain + "." + ext) for ext in ("crt", "key", "csr", "conf")]
+    if any(exists(file) for file in files):
+        sys.exit(f"Herd site '{name}' is occupied without a matching link")
+    if mode == "claim":
+        if not Path(folder).is_dir():
+            sys.exit("Worktree folder is missing")
+        sites.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(Path(folder).resolve())
+PY
 }
 
 # 05-database.sh - Database and Herd operations
@@ -2313,6 +2503,17 @@ db_name_for() {
     worktree_database_for "$repo" "$branch" "$3"
     return $?
   fi
+  local hash prefix
+  hash="$(worktree_identity_hash "$repo" "$branch")" || return 1
+  slugify_string "$repo"
+  prefix="${REPLY//-/_}"
+  slugify_string "${4:-$branch}"
+  prefix+="__${REPLY//-/_}"
+  print -r -- "${prefix:0:50}__${hash}"
+}
+
+legacy_db_name_for() {
+  local repo="$1" branch="$2"
   # Defence-in-depth: strip backticks so the name can never break out of a
   # `quoted` MySQL identifier even if a caller bypasses upstream validation.
   repo="${repo//\`/}"
@@ -2370,7 +2571,7 @@ worktree_database_for() {
   local sidecar db_name="" expected
   sidecar="$(worktree_database_file "$wt_path")" || return 1
   if [[ -e "$sidecar" || -L "$sidecar" ]]; then
-    [[ -f "$sidecar" && -r "$sidecar" ]] || return 1
+    [[ ! -L "$sidecar" && -f "$sidecar" && -r "$sidecar" ]] || return 1
     db_name="$(<"$sidecar")"
     _validate_database_name "$db_name" || return 1
     print -r -- "$db_name"
@@ -2386,11 +2587,11 @@ worktree_database_for() {
     return 0
   fi
 
-  expected="$(worktree_path_for "$repo" "$branch")"
+  expected="$HERD_ROOT/${repo}-worktrees/$(legacy_site_name_for "$repo" "$branch")"
   # Without recorded metadata, a custom folder could be an alias OR a move.
   # Guessing either name could select an unrelated database for backup/drop.
   [[ "${wt_path:A}" == "${expected:A}" ]] || return 1
-  db_name_for "$repo" "$branch"
+  legacy_db_name_for "$repo" "$branch"
 }
 
 set_worktree_database() {
@@ -2398,11 +2599,55 @@ set_worktree_database() {
   _validate_database_name "$db_name" || return 1
   sidecar="$(worktree_database_file "$wt_path")" || return 1
   tmp="$(mktemp "${sidecar}.tmp.XXXXXX")" || return 1
-  if print -r -- "$db_name" > "$tmp" && mv -f "$tmp" "$sidecar"; then
+  if print -r -- "$db_name" >| "$tmp" && mv -f "$tmp" "$sidecar"; then
     return 0
   fi
   rm -f "$tmp"
   return 1
+}
+
+# Destructive operations require an explicit identity and must not affect a
+# database selected by another registered worktree. REPLY explains a refusal.
+worktree_database_is_private() {
+  local repo="$1" wt_path="$2" db_name="$3" require_env="${4:-false}"
+  local sidecar actual="" other_path other_db entry
+  REPLY="database ownership could not be verified for '$wt_path'"
+  sidecar="$(worktree_database_file "$wt_path")" || return 1
+  [[ ! -L "$sidecar" && -f "$sidecar" && -r "$sidecar" && "$(<"$sidecar")" == "$db_name" ]] || return 1
+  actual="$(_read_config_pairs "$wt_path/.env" _database_env_pair)" || return 1
+  if [[ "$require_env" == true && -z "$actual" ]] || [[ -n "$actual" && "$actual" != "$db_name" ]]; then
+    REPLY="the database selected by .env differs from the recorded worktree database '$db_name'"
+    return 1
+  fi
+
+  local registry
+  local -a members=()
+  for registry in "$HERD_ROOT"/*.git(N); do
+    REPLY="cannot verify the worktrees registered in '$registry'"
+    collect_worktrees "$registry" members || return 1
+    local other_repo="${${registry:t}%.git}"
+    for entry in "${members[@]}"; do
+      other_path="${entry%%$'\0'*}"
+      [[ "${other_path:A}" != "${wt_path:A}" ]] || continue
+      if [[ ! -d "$other_path" ]]; then
+        REPLY="worktree '$other_path' is registered but its folder is missing, so its database cannot be checked; restore it, or run 'grove prune $other_repo' if it is gone for good"
+        return 1
+      fi
+      REPLY="cannot read the database selected or recorded by worktree '$other_path'"
+      other_db="$(_read_config_pairs "$other_path/.env" _database_env_pair)" || return 1
+      sidecar="$(worktree_database_file "$other_path")" || return 1
+      [[ ! -L "$sidecar" && ( ! -e "$sidecar" || ( -f "$sidecar" && -r "$sidecar" ) ) ]] || return 1
+      if [[ -z "$other_db" && ! -f "$sidecar" ]]; then
+        other_db="$(worktree_database_for "$other_repo" "${entry#*$'\0'}" "$other_path")" || return 1
+      fi
+      if [[ "$other_db" == "$db_name" ]] || [[ -f "$sidecar" && "$(<"$sidecar")" == "$db_name" ]]; then
+        REPLY="database '$db_name' is also selected by worktree '$other_path'"
+        return 1
+      fi
+    done
+  done
+  REPLY=""
+  return 0
 }
 
 # _validate_database_name — Reject unsafe MySQL identifiers supplied by hooks
@@ -2413,6 +2658,17 @@ _validate_database_name() {
     warn "Refusing database operation for invalid database name: '$db_name'"
     return 1
   fi
+}
+
+# Only the installed database hook requests a database for a new worktree.
+check_new_database_available() {
+  local repo="$1" db_name="$2" creator="$GROVE_HOOKS_DIR/post-add.d/03-create-database.sh" occupied
+  [[ "$DB_CREATE" == true && "${GROVE_SKIP_DB:-}" != true ]] || return 0
+  [[ -x "$creator" || -x "${creator:h}/$repo/${creator:t}" ]] || return 0
+  _validate_database_name "$db_name" || return 1
+  occupied="$(MYSQL_PWD="${DB_PASSWORD:-}" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -N -B \
+    -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE schema_name='$db_name';" 2>/dev/null)" || return 1
+  [[ "$occupied" == 0 ]]
 }
 
 # create_database — Create a MySQL database (respects DB_CREATE config)
@@ -2437,7 +2693,7 @@ create_database() {
   info "Creating database ${C_CYAN}$db_name${C_RESET}"
 
   # Use MYSQL_PWD env var instead of -p flag to avoid password exposure in ps
-  if MYSQL_PWD="${DB_PASSWORD:-}" "${mysql_cmd[@]}" -e "CREATE DATABASE IF NOT EXISTS \`$db_name\`;" 2>/dev/null; then
+  if MYSQL_PWD="${DB_PASSWORD:-}" "${mysql_cmd[@]}" -e "CREATE DATABASE \`$db_name\`;" 2>/dev/null; then
     ok "Database created: $db_name"
     return 0
   else
@@ -2567,7 +2823,8 @@ drop_database() {
 
 # unsecure_site — Remove Herd SSL for a site and clean up nginx/certificate files
 unsecure_site() {
-  local site_name="$1"
+  local site_name="$1" wt_path="$2"
+  grove_herd_site owned "$site_name" "$wt_path" || return 1
 
   if ! command -v herd >/dev/null 2>&1; then
     return 0
@@ -2582,12 +2839,13 @@ unsecure_site() {
   fi
 
   # Clean up Herd nginx configs and certificates to prevent stale config issues
-  cleanup_herd_site "$site_name"
+  cleanup_herd_site "$site_name" "$wt_path"
 }
 
 # cleanup_herd_site — Remove stale Herd nginx config and certificate files for a site
 cleanup_herd_site() {
-  local site_name="$1"
+  local site_name="$1" wt_path="$2"
+  grove_herd_site owned "$site_name" "$wt_path" || return 1
 
   # Validate BEFORE deriving any path we rm: site_name is interpolated straight
   # into delete targets, so a hostile value (path traversal, slash, dash, empty)
@@ -2617,6 +2875,7 @@ cleanup_herd_site() {
     fi
   done
 
+  rm -f "$HERD_CONFIG/valet/Sites/$site_name" || return 1
   if [[ "$cleaned" == true ]]; then
     dim "  Cleaned up Herd nginx config and certificates"
   fi
@@ -2699,6 +2958,22 @@ _run_single_hook() {
   local db_name="$8"
   local hook_name="$9"
 
+  # A dry run names the hook and stops there: a hook may act for real.
+  if [[ "${DRY_RUN:-false}" == true ]]; then
+    print -r -- "     ${hook_script#$GROVE_HOOKS_DIR/}"
+    return 0
+  fi
+
+  # Older installed copies of the bundled Herd hooks act on a name without checking its owner.
+  if command -v herd >/dev/null 2>&1 && [[ "${hook_script:t}" == 01-herd-unsecure.sh && "$hook_name" == post-rm ]]; then
+    local site="${wt_path:t}" full="${app_url#*://}"
+    if ! grove_herd_site owned "$site" "$wt_path" 2>/dev/null ||
+       { [[ "$full" != "$site.test" ]] && { [[ "$full" != *."$site.test" ]] || ! grove_herd_site owned "${full%.test}" "$wt_path" 2>/dev/null; }; }; then
+      warn "Skipped Herd cleanup: cannot verify ownership of '$site' and its URL"
+      return 0
+    fi
+  fi
+
   # The subshell's exit status (and therefore this function's return value) is
   # the hook's own exit status, so callers can gate on pre-* hook failures.
   (
@@ -2734,6 +3009,22 @@ _run_single_hook() {
 
     exit $hook_status
   )
+}
+
+# skip_hooks_without_database — Return 0 (skip) when the database is unknown
+#
+# Pulling and rebasing never touch a database, so pull/sync proceed without
+# one. Their hooks might (migrations, cache rebuilds), so with no recorded
+# database they are skipped, with a warning when any would have run, rather
+# than run against whatever .env happens to point at.
+skip_hooks_without_database() {
+  local hook_name="$1" repo="$2" branch="$3" db_name="$4"
+  [[ -z "$db_name" ]] || return 1
+  setopt local_options bare_glob_qual
+  local -a pending=("$GROVE_HOOKS_DIR/$hook_name"(N) "$GROVE_HOOKS_DIR/$hook_name.d"/*(N-.) "$GROVE_HOOKS_DIR/$hook_name.d/$repo"/*(N-.))
+  (( ${#pending} == 0 )) ||
+    warn "Skipped $hook_name hooks: no database is recorded for '$branch' (record it in grove-database or DB_DATABASE in .env to run them)"
+  return 0
 }
 
 # run_hooks — Execute lifecycle hooks (global, numbered, and repo-specific) for an event
@@ -2775,7 +3066,7 @@ run_hooks() {
     if ! verify_hook_security "$hook_file"; then
       [[ $is_gating -eq 1 ]] && overall_status=1
     else
-      info "Running ${C_CYAN}$hook_name${C_RESET} hook..."
+      [[ "${DRY_RUN:-false}" == true ]] || info "Running ${C_CYAN}$hook_name${C_RESET} hook..."
       if ! _run_single_hook "$hook_file" "Hook ${C_CYAN}$hook_name${C_RESET}" \
         "$repo" "$branch" "$branch_slug" "$wt_path" "$app_url" "$db_name" "$hook_name"; then
         [[ $is_gating -eq 1 ]] && overall_status=1
@@ -2831,6 +3122,9 @@ run_hooks() {
     for entry in "${(on)hook_entries[@]}"; do
       hook_script="${entry##*$'\t'}"
 
+      case "${hook_script:t}" in
+        *.bak|*.orig|*'~'|*' copy.sh'|*' copy '<->.sh) continue ;;
+      esac
       if [[ ! -x "$hook_script" ]]; then
         dim "  Hook ${hook_script:t} exists but is not executable. Run: chmod +x $hook_script"
         [[ $is_gating -eq 1 ]] && overall_status=1
@@ -2847,9 +3141,10 @@ run_hooks() {
       display_path="$script_name"
       [[ "$hook_script" == "$repo_hooks_d/"* ]] && display_path="$repo/$script_name"
 
-      info "Running ${C_CYAN}$hook_name.d/$display_path${C_RESET}..."
+      [[ "${DRY_RUN:-false}" == true ]] || info "Running ${C_CYAN}$hook_name.d/$display_path${C_RESET}..."
       if ! _run_single_hook "$hook_script" "  $display_path" \
         "$repo" "$branch" "$branch_slug" "$wt_path" "$app_url" "$db_name" "$hook_name"; then
+        [[ "$hook_name" == post-add && "$script_name" == 03-create-database.sh ]] && return 1
         [[ $is_gating -eq 1 ]] && overall_status=1
       fi
     done
@@ -3004,38 +3299,27 @@ load_template() {
     die "$error_msg"
   fi
 
-  # Parse template file (only allow GROVE_SKIP_* and TEMPLATE_DESC)
-  while IFS='=' read -r key value || [[ -n "$key" ]]; do
-    # Skip comments and empty lines
-    [[ "$key" =~ ^[[:space:]]*# ]] && continue
-    [[ -z "$key" || "$key" =~ ^[[:space:]]*$ ]] && continue
-
-    # Trim whitespace from key
-    key="${key#"${key%%[![:space:]]*}"}"
-    key="${key%"${key##*[![:space:]]}"}"
-
-    # Remove quotes and trailing comments from value
-    value="${value#\"}"
-    value="${value%\"}"
-    value="${value#\'}"
-    value="${value%\'}"
-    value="${value%%#*}"
-    value="${value%"${value##*[![:space:]]}"}"
-
-    # Only allow GROVE_SKIP_* variables with true/false values (security)
+  # Parse with the shared literal parser (never sourced; quotes and trailing
+  # comments handled there). Only GROVE_SKIP_* true/false is applied (security).
+  _apply_template_pair() {
+    local key="$1" value="$2"
     case "$key" in
       GROVE_SKIP_*)
+        if [[ ! "$key" =~ ^GROVE_SKIP_[A-Za-z0-9_]+$ ]]; then
+          warn "Invalid template variable name '$key' - skipping"
+          return 0
+        fi
         # Security: Only allow true/false values to prevent command injection
         if [[ "$value" != "true" && "$value" != "false" ]]; then
           warn "Invalid value for $key: '$value' (must be true or false) - skipping"
-          continue
+          return 0
         fi
         export "$key"="$value"
         ;;
-      TEMPLATE_DESC) ;; # Ignore, used for display only
-      *) ;; # Ignore other variables (security)
+      *) ;; # Ignore other variables, including TEMPLATE_DESC (security)
     esac
-  done < "$template_file"
+  }
+  _read_config_pairs "$template_file" _apply_template_pair
 
   dim "  Applied template: $template_name"
 }
@@ -3130,7 +3414,7 @@ format_json() {
       jq_coloured=false
     fi
   elif [[ "$_GROVE_JSON_FORMATTER" == "python3" ]]; then
-    if formatted="$(print -r -- "$json" | python3 -m json.tool 2>/dev/null)"; then
+    if formatted="$(print -r -- "$json" | python3 -I -m json.tool 2>/dev/null)"; then
       result="$formatted"
     fi
   fi
@@ -3720,6 +4004,7 @@ interactive_add() {
     warn "No remote branches found - using $DEFAULT_BASE as the base"
   else
     base="$(print -rl -- "${branch_list[@]}" | _fzf_select --prompt="Base branch: " --height=40% --reverse --query="$DEFAULT_BASE")" || return $?
+    [[ -n "$base" ]] || die "No base branch selected"
   fi
   [[ -n "$base" ]] || base="$DEFAULT_BASE"
 
@@ -3734,15 +4019,16 @@ interactive_add() {
   local branch=""
   while [[ -z "$branch" ]]; do
     print -n "  Branch name: "
-    read -r branch
+    read -r branch || die "Branch name input cancelled"
 
     if [[ -z "$branch" ]]; then
       warn "Branch name required"
       continue
     fi
 
-    # Validate
-    if ! validate_name "$branch" "branch" 2>/dev/null; then
+    # Validate in a subshell: validate_name exits on failure, which would
+    # otherwise end the whole wizard instead of reprompting.
+    if ! ( validate_name "$branch" "branch" ) 2>/dev/null; then
       warn "Invalid branch name"
       branch=""
       continue
@@ -3780,6 +4066,7 @@ interactive_add() {
 $templates"
 
     template="$(echo "$templates" | _fzf_select --prompt="Template: " --height=40% --reverse)" || return $?
+    [[ -n "$template" ]] || die "No template selected (choose (none) to skip)"
 
     if [[ "$template" != "(none)" && -n "$template" ]]; then
       GROVE_TEMPLATE="$template"
@@ -3855,8 +4142,8 @@ interactive_dashboard() {
     collect_worktree_statuses "$git_dir"
 
     for wt_entry in "${repo_wts[@]}"; do
-      wt_path="${wt_entry%%|*}"
-      branch="${wt_entry##*|}"
+      wt_path="${wt_entry%%$'\0'*}"
+      branch="${wt_entry#*$'\0'}"
       [[ -d "$wt_path" && "$branch" != "$GROVE_DETACHED_BRANCH" ]] || continue
 
       result="$(calculate_health_score "$wt_path")" || result="F|0|error"
@@ -3874,7 +4161,7 @@ interactive_dashboard() {
       display_line="$(printf "%-15s │ %-30s │ %s │ %s │ %-6s" \
         "${repo_name:0:15}" "${branch:0:30}" "$grade" "$dirty_icon" "$age")"
 
-      entries+=("${display_line}|${repo_name}|${branch}|${wt_path}")
+      entries+=("${display_line}"$'\0'"${repo_name}"$'\0'"${branch}"$'\0'"${wt_path}")
     done
   done
 
@@ -3898,7 +4185,6 @@ Actions: [p]ull [s]ync [o]pen [c]ode [r]emove [i]nfo [Enter]=cd"
     --ansi
     --expect='p,s,o,c,r,i,enter'
     --preview-window=hidden
-    --bind='ctrl-r:reload(echo "REFRESH")'
   )
 
   # Only use --height if we have a proper terminal
@@ -3913,7 +4199,7 @@ Actions: [p]ull [s]ync [o]pen [c]ode [r]emove [i]nfo [Enter]=cd"
   local -a rows=()
   local i
   for (( i = 1; i <= ${#entries}; i++ )); do
-    rows+=("$i"$'\t'"${entries[i]%%|*}")
+    rows+=("$i"$'\t'"${entries[i]%%$'\0'*}")
   done
 
   selection="$(printf '%s\n' "${rows[@]}" | _fzf_select "${fzf_opts[@]}")" || return $?
@@ -3933,11 +4219,11 @@ Actions: [p]ull [s]ync [o]pen [c]ode [r]emove [i]nfo [Enter]=cd"
   local full_entry="${entries[sel_idx]}"
 
   # Parse the entry: display|repo|branch|path
-  local rest="${full_entry#*|}"
-  local repo="${rest%%|*}"
-  rest="${rest#*|}"
-  local branch="${rest%%|*}"
-  local wt_path="${rest#*|}"
+  local rest="${full_entry#*$'\0'}"
+  local repo="${rest%%$'\0'*}"
+  rest="${rest#*$'\0'}"
+  local branch="${rest%%$'\0'*}"
+  local wt_path="${rest#*$'\0'}"
 
   print -r -- ""
   info "Selected: ${C_CYAN}$repo${C_RESET} / ${C_MAGENTA}$branch${C_RESET}"
@@ -4476,19 +4762,33 @@ _disable_shared_deps() {
     return 0
   fi
 
-  local target; target="$(readlink "$dep_path" 2>/dev/null)"
+  # :A resolves a relative link against the worktree, not the caller's cwd
+  local target="${dep_path:A}" link; link="$(readlink "$dep_path")"
 
-  # Remove symlink
-  rm "$dep_path"
-
-  # Copy from shared back to local if it exists
-  if [[ -d "$target" ]]; then
-    info "  Copying $dep_type back to local..."
-    cp -R "$target" "$dep_path"
-    ok "  Restored local $dep_type"
-  else
+  if [[ ! -d "$target" ]]; then
+    rm "$dep_path" || return 1
     dim "  Shared cache was empty"
+    return 0
   fi
+
+  # Copy beside the link first; the link is only replaced once the copy is whole
+  local staging_dir
+  staging_dir="$(mktemp -d "$wt_path/.$dep_type.grove-unshare.XXXXXX")" || return 1
+  local staging="$staging_dir/$dep_type"
+  info "  Copying $dep_type back to local..."
+  if ! cp -R "$target" "$staging"; then
+    rm -rf "$staging_dir"
+    warn "  Failed to copy $dep_type; kept the shared link"
+    return 1
+  fi
+  if ! rm "$dep_path" || ! mv "$staging" "$dep_path"; then
+    rm -rf "$staging_dir"
+    [[ -e "$dep_path" || -L "$dep_path" ]] || ln -s "$link" "$dep_path"
+    warn "  Failed to replace the $dep_type link; kept the shared link"
+    return 1
+  fi
+  rmdir "$staging_dir"
+  ok "  Restored local $dep_type"
 }
 
 # Display the shared dependency status for a worktree (vendor and node_modules)
@@ -4561,10 +4861,12 @@ _share_deps_dispatch() {
       print -r -- "${C_BOLD}Disabling shared dependencies${C_RESET}"
       print -r -- ""
 
+      local failed=false
       for dep_type in vendor node_modules; do
-        _disable_shared_deps "$wt_path" "$dep_type"
+        _disable_shared_deps "$wt_path" "$dep_type" || failed=true
       done
 
+      [[ "$failed" == false ]] || die "Could not disable every shared dependency"
       print -r -- ""
       ok "Shared dependencies disabled"
       print -r -- ""
@@ -4729,8 +5031,15 @@ cmd_share_deps_clean() {
 # chose, so it fails instead.
 removal_check_binary() {
   if [[ -n "${GROVE_REMOVAL_CHECK_BIN:-}" ]]; then
-    command -v "$GROVE_REMOVAL_CHECK_BIN" >/dev/null 2>&1 || return 1
-    print -r -- "$GROVE_REMOVAL_CHECK_BIN"
+    local resolved
+    resolved="$(command -v -- "$GROVE_REMOVAL_CHECK_BIN")" || return 1
+    [[ "$resolved" == */* && -f "$resolved" && -x "$resolved" ]] || return 1
+    print -r -- "${resolved:a}"
+    return 0
+  fi
+
+  if (( $+functions[bundled_removal_check] )); then
+    print -r -- bundled_removal_check
     return 0
   fi
 
@@ -4773,7 +5082,9 @@ removal_gate() {
   fi
 
   local verdict=""
-  verdict="$("$gate" "$wt_path" 2>&1)" && return 0
+  local -a flags=()
+  [[ "$gate" == bundled_removal_check && "${KEEP_IGNORED:-false}" == true ]] && flags+=(--keep-ignored)
+  verdict="$("$gate" "$wt_path" "${flags[@]}" 2>&1)" && return 0
   REPLY="$verdict"
   return 1
 }
@@ -4791,40 +5102,36 @@ removal_can_prompt() {
 
 # _update_env_app_url — Rewrite ONLY the APP_URL= line in a .env file, preserving every
 # other line. Uses a line-anchored loop (NOT a whole-file glob, which would greedily match
-# across newlines and delete everything after APP_URL=). Writes via a temp file, then copies
-# the new contents back into the ORIGINAL file in place — so the .env's original permissions,
-# ownership and any symlink target are preserved (a plain `mv` would replace the file and drop
-# all of that).
-# Args: $1 = path to .env file, $2 = new URL. Returns 0 if APP_URL was found and updated.
+# across newlines and delete everything after APP_URL=). Replace the resolved target
+# atomically, keeping its metadata and leaving a symlinked .env in place.
+# Args: $1 = path to .env file, $2 = new URL. Returns 0 if updated, 1 if absent,
+# or 2 on an I/O failure (callers must not report a successful move).
 _update_env_app_url() {
   local env_file="$1" new_url="$2"
   [[ -f "$env_file" ]] || return 1
 
-  local line found=false
-  local tmp="${env_file}.grove.tmp"
-  : > "$tmp" || return 1
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == APP_URL=* ]]; then
-      print -r -- "APP_URL=$new_url" >> "$tmp"
-      found=true
-    else
-      print -r -- "$line" >> "$tmp"
-    fi
-  done < "$env_file"
-
-  if [[ "$found" == true ]]; then
-    # Copy contents back into the original file (preserves mode, owner, symlink),
-    # rather than mv'ing the temp over it (which would inherit the temp's perms
-    # and break a symlinked .env).
-    if cat "$tmp" > "$env_file"; then
-      rm -f "$tmp"
-      return 0
-    fi
+  local env_target="${env_file:A}" line found=false tmp_dir
+  # A private directory prevents temporary credentials being exposed even when
+  # cp -p restores a less restrictive original mode before replacement.
+  tmp_dir="$(mktemp -d "${env_target}.grove.XXXXXX")" || return 2
+  local tmp="$tmp_dir/.env"
+  {
+    cp -p "$env_target" "$tmp" || return 2
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == APP_URL=* ]]; then
+        print -r -- "APP_URL=$new_url" || return 2
+        found=true
+      else
+        print -r -- "$line" || return 2
+      fi
+    done < "$env_target" >| "$tmp" || return 2
+    [[ "$found" == true ]] || return 1
+    mv -f "$tmp" "$env_target" || return 2
+  } always {
     rm -f "$tmp"
-    return 1
-  fi
-  rm -f "$tmp"
-  return 1
+    rmdir "$tmp_dir"
+  }
+  return 0
 }
 
 # ── Transaction undo helpers ──────────────────────────────────────────────
@@ -4837,21 +5144,16 @@ _update_env_app_url() {
 _undo_worktree_add() {
   local git_dir="$1" wt_path="$2"
   [[ -n "$wt_path" ]] || return 0
-  if [[ -d "$wt_path" ]]; then
-    git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>/dev/null || /bin/rm -rf "$wt_path" 2>/dev/null
-  fi
-  git --git-dir="$git_dir" worktree prune 2>/dev/null || true
+  git --git-dir="$git_dir" worktree remove --force "$wt_path"
 }
 
 # _undo_herd_site — Retire a Herd site that was secured mid-operation.
 # Args: $1 = site name (e.g. the worktree directory basename).
 _undo_herd_site() {
-  local site_name="$1"
-  [[ -n "$site_name" ]] || return 0
-  if command -v herd >/dev/null 2>&1; then
-    herd unsecure "$site_name" >/dev/null 2>&1 || true
+  local site_name="$1" wt_path="$2"
+  if command -v herd >/dev/null 2>&1 && grove_herd_site owned "$site_name" "$wt_path" 2>/dev/null; then
+    unsecure_site "$site_name" "$wt_path" || true
   fi
-  cleanup_herd_site "$site_name" 2>/dev/null || true
 }
 
 # _undo_clone — Remove a bare repo directory created by cmd_clone.
@@ -4918,24 +5220,14 @@ cmd_add() {
     derive_name="$REPLY"
   fi
 
-  local wt_path; wt_path="$(worktree_path_for "$repo" "$derive_name")"
-  local app_url; app_url="$(url_for "$repo" "$derive_name")"
-  local db_name; db_name="$(db_name_for "$repo" "$derive_name")"
+  local wt_path app_url db_name
+  wt_path="$(worktree_path_for "$repo" "$branch" "$derive_name")" ||
+    error_exit "INVALID_INPUT" "cannot generate a unique worktree site name" 2
+  app_url="$(worktree_site_url "$wt_path")"
+  db_name="$(db_name_for "$repo" "$branch" "" "$derive_name")" ||
+    error_exit "INVALID_INPUT" "cannot generate a unique worktree database name" 2
 
-  if [[ -n "$GROVE_DIR" ]]; then
-    dim "Using custom worktree dir: ${wt_path:t} (branch: $branch)"
-  else
-    # Check if site name was shortened for SSL compatibility
-    slugify_branch "$branch"
-    local full_slug="$REPLY"
-    local full_site_name="${repo}--${full_slug}"
-    local actual_site_name="${wt_path:t}"
-    if [[ "$full_site_name" != "$actual_site_name" ]]; then
-      dim "Site name shortened for SSL compatibility"
-      dim "  Full: $full_site_name (${#full_site_name} chars)"
-      dim "  Used: $actual_site_name (${#actual_site_name} chars)"
-    fi
-  fi
+  [[ -z "$GROVE_DIR" ]] || dim "Using custom worktree dir: ${wt_path:t} (branch: $branch)"
 
   # Dry-run mode - show what would happen without executing
   if [[ "$DRY_RUN" == true ]]; then
@@ -4986,6 +5278,18 @@ cmd_add() {
     return 0
   fi
 
+  [[ ! -L "${wt_path:h}" ]] || error_exit "WORKTREE_EXISTS" "worktree container is a symlink" 4
+  if command -v herd >/dev/null 2>&1 && [[ "${GROVE_SKIP_HERD:-}" != true ]]; then
+    local site
+    for site in "${wt_path:t}" "${GROVE_URL_SUBDOMAIN:+${GROVE_URL_SUBDOMAIN}.${wt_path:t}}"; do
+      [[ -z "$site" ]] || grove_herd_site available "$site" "$wt_path" ||
+        error_exit "SITE_IN_USE" "cannot claim Herd site '$site'" 4
+    done
+  fi
+
+  check_new_database_available "$repo" "$db_name" ||
+    error_exit "DATABASE_IN_USE" "database '$db_name' already exists or availability could not be verified" 4
+
   # Ensure we can fetch all branches (fix corrupted refspecs)
   ensure_fetch_refspec "$git_dir"
 
@@ -4997,7 +5301,7 @@ cmd_add() {
   if [[ "$base" == origin/* ]]; then
     local remote_branch="${base#origin/}"
     dim "  Fetching latest: $remote_branch"
-    git --git-dir="$git_dir" fetch origin "$remote_branch:refs/remotes/origin/$remote_branch" --force 2>/dev/null || true
+    git --git-dir="$git_dir" fetch origin "${remote_branch}:refs/remotes/origin/$remote_branch" --force 2>/dev/null || true
   fi
 
   # Check if branch exists on remote (using ls-remote for accuracy)
@@ -5014,8 +5318,8 @@ cmd_add() {
     if [[ "$branch_local" == false ]]; then
       info "Found branch on remote: ${C_MAGENTA}$branch${C_RESET}"
       dim "  Fetching to local..."
-      git --git-dir="$git_dir" fetch origin "$branch:$branch" 2>/dev/null || \
-        git --git-dir="$git_dir" fetch origin "$branch:refs/remotes/origin/$branch" 2>/dev/null || true
+      git --git-dir="$git_dir" fetch origin "${branch}:$branch" 2>/dev/null || \
+        git --git-dir="$git_dir" fetch origin "${branch}:refs/remotes/origin/$branch" 2>/dev/null || true
       # Recheck local
       if git --git-dir="$git_dir" show-ref --quiet "refs/heads/$branch"; then
         branch_local=true
@@ -5023,7 +5327,7 @@ cmd_add() {
     fi
   fi
 
-  [[ ! -d "$wt_path" ]] || error_exit "WORKTREE_EXISTS" "worktree already exists at '$wt_path'" 4
+  [[ ! -e "$wt_path" && ! -L "$wt_path" ]] || error_exit "WORKTREE_EXISTS" "worktree already exists at '$wt_path'" 4
 
   # If branch doesn't exist anywhere, warn the user before creating
   if [[ "$branch_local" == false && "$branch_on_remote" == false ]]; then
@@ -5070,19 +5374,29 @@ cmd_add() {
   local created_from_base=false
   if [[ "$branch_local" == true ]]; then
     info "Creating worktree from existing branch: ${C_MAGENTA}$branch${C_RESET}"
-    git --git-dir="$git_dir" worktree add "$wt_path" "$branch" >&2
+    git --git-dir="$git_dir" worktree add "$wt_path" "$branch" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   elif [[ "$branch_on_remote" == true ]]; then
     # Branch exists on remote but fetch to local failed - try worktree add with remote tracking
     info "Creating worktree tracking remote branch: ${C_MAGENTA}origin/$branch${C_RESET}"
-    git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2
+    git --git-dir="$git_dir" worktree add --track -b "$branch" "$wt_path" "origin/$branch" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   else
     created_from_base=true
-    info "Creating NEW branch ${C_MAGENTA}$branch${C_RESET} from ${C_DIM}$base${C_RESET}"
-    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$base" >&2
+    # The fetch moves origin/<base> but never a local <base>, so a local base that is only behind starts from origin's.
+    local start_point="$base"
+    if [[ "$base" != origin/* ]] \
+      && git --git-dir="$git_dir" show-ref --quiet "refs/heads/$base" \
+      && git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$base" \
+      && git --git-dir="$git_dir" merge-base --is-ancestor "refs/heads/$base" "refs/remotes/origin/$base"; then
+      start_point="origin/$base"
+    fi
+    info "Creating NEW branch ${C_MAGENTA}$branch${C_RESET} from ${C_DIM}$start_point${C_RESET}"
+    git --git-dir="$git_dir" worktree add --no-track -b "$branch" "$wt_path" "$start_point" >&2 ||
+      error_exit "GIT_ERROR" "could not create the worktree at '$wt_path'" 4
   fi
   # Worktree now exists on disk — register its removal (and any Herd site set up
   # by post-add hooks) so a later failure tears down the partial state.
-  transaction_register _undo_herd_site "${wt_path:t}"
   transaction_register _undo_worktree_add "$git_dir" "$wt_path"
 
   # Ensure config.worktree exists when bare repo uses extensions.worktreeConfig
@@ -5095,14 +5409,14 @@ cmd_add() {
   if [[ "$branch_on_remote" == true ]]; then
     # Branch already exists on remote, just set up tracking
     dim "  Branch already exists on remote - setting up tracking"
-    /usr/bin/git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null 2>&1 || true
+    git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null 2>&1 || true
   elif [[ "${GROVE_SKIP_PUSH:-}" == "true" ]]; then
     # The template asked for a local-only branch - leave pushing to the caller
     dim "  Skipping push (GROVE_SKIP_PUSH=true): git push -u origin $branch"
   else
     # New branch - push to remote
     info "Pushing new branch to remote..."
-    if GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git -C "$wt_path" push -u origin "$branch:$branch" 2>/dev/null; then
+    if git -C "$wt_path" push -u origin "${branch}:$branch" 2>/dev/null; then
       ok "Remote branch created and tracking set"
     else
       dim "  Push failed (may need to push manually later): git push -u origin $branch"
@@ -5121,7 +5435,12 @@ cmd_add() {
   transaction_commit
 
   # Run post-add hooks
-  run_hooks "post-add" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
+  if ! run_hooks "post-add" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"; then
+    # A failed creator cannot establish ownership. Do not allow a later database drop.
+    local db_file; db_file="$(worktree_database_file "$wt_path")" || return 1
+    rm -f "$db_file" || error_exit "IO_ERROR" "could not clear the unverified database identity" 5
+    error_exit "HOOK_FAILED" "worktree created, but database creation failed; subsequent setup hooks were skipped" 5
+  fi
 
   # Restart Herd services to pick up new site
   restart_herd_service
@@ -5173,13 +5492,20 @@ cmd_rm() {
     wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
       error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
   fi
+  if [[ -d "$wt_path/.git" && "${git_dir:A}" == "${wt_path:A}/.git" ]]; then
+    error_exit "WORKTREE_IN_USE" "cannot remove the repository's primary checkout" 6
+  fi
+  # A lock is the owner saying "never remove this". No flag lifts it: unlock first.
+  if worktree_lock_reason "$git_dir" "$wt_path"; then
+    error_exit "WORKTREE_LOCKED" "worktree is locked${REPLY:+ ($REPLY)}; run 'grove unlock $repo ${branch:-<branch>}' first if you really mean to remove it" 6
+  fi
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
-  # A forced removal must not depend on the database. When it cannot be
-  # identified, remove the worktree but never back up or drop a guessed name.
+  # Only a requested drop depends on the database. When it cannot be identified,
+  # remove the worktree but never back up or drop a guessed name.
   local db_name
   if ! db_name="$(db_name_for "$repo" "$branch" "$wt_path")"; then
-    [[ "$FORCE" == true ]] ||
-      error_exit "DATABASE_UNKNOWN" "cannot determine database for '$branch'; record its database in grove-database or DB_DATABASE in .env, or use -f to remove without touching any database" 5
+    [[ "$FORCE" == true || "$DROP_DB" != true ]] ||
+      error_exit "DATABASE_UNKNOWN" "cannot determine database for '$branch', so it cannot be dropped; record its database in grove-database or DB_DATABASE in .env, or remove the worktree without dropping a database" 5
     warn "Cannot determine database for '$branch' - removing without backing up or dropping any database"
     db_name=""
     DROP_DB=false
@@ -5190,9 +5516,60 @@ cmd_rm() {
   ensure_bare_repo "$git_dir"
   [[ -d "$wt_path" ]] || error_exit "WORKTREE_NOT_FOUND" "worktree not found at '$wt_path'" 3
 
+  local current_link=""
+  if current_link="$(worktree_current_link_for "$wt_path")"; then
+    [[ "$FORCE" == true ]] || error_exit "WORKTREE_IN_USE" "worktree is selected by '$current_link'; switch the live site first or use -f" 6
+    warn "Removing the worktree will break the live-site link '$current_link'"
+  fi
+  if [[ "$DROP_DB" == true ]] && ! worktree_database_is_private "$repo" "$wt_path" "$db_name"; then
+    error_exit "DATABASE_UNSAFE" "$REPLY; no database will be dropped" 5
+  fi
+
   # Branch protection check
-  if [[ -n "$branch" ]] && is_protected_branch "$branch" && [[ "$FORCE" == false ]]; then
-    error_exit "PROTECTED_BRANCH" "branch '$branch' is protected, use -f to force removal" 4
+  # --allow-protected lifts only this check; every other safeguard still applies.
+  if [[ -n "$branch" ]] && is_protected_branch "$branch" && [[ "$FORCE" == false && "$ALLOW_PROTECTED" != true ]]; then
+    error_exit "PROTECTED_BRANCH" "branch '$branch' is protected, use --allow-protected or -f to remove it" 4
+  fi
+
+  # Dry-run mode - say what would happen, then stop before any hook, git or
+  # Herd action. The gate and the hook listing only read.
+  if [[ "${DRY_RUN:-false}" == true ]]; then
+    print -r -- ""
+    print -r -- "${C_BOLD}Dry Run Preview${C_RESET}"
+    print -r -- ""
+    print -r -- "  Repository:  ${C_CYAN}$repo${C_RESET}"
+    print -r -- "  Branch:      ${C_MAGENTA}${branch:-(detached)}${C_RESET}"
+    print -r -- "  Path:        $wt_path"
+    print -r -- "  Herd site:   ${C_CYAN}$site_name${C_RESET} ($app_url)"
+    if [[ "$DROP_DB" == true ]]; then
+      print -r -- "  Database:    ${C_CYAN}${db_name}${C_RESET} - dropped by the post-rm hooks (--drop-db)"
+    else
+      print -r -- "  Database:    ${C_CYAN}${db_name:-unknown}${C_RESET} - kept"
+    fi
+    print -r -- ""
+    print -r -- "${C_BOLD}Actions:${C_RESET}"
+    if removal_gate "$wt_path"; then
+      print -r -- "  1. Removal check: nothing unsaved would be lost"
+    else
+      print -r -- "  1. Removal check: ${C_YELLOW}blocked${C_RESET}"
+      print -r -- "${C_YELLOW}$REPLY${C_RESET}"
+    fi
+    [[ "${KEEP_IGNORED:-false}" != true ]] || print -r -- "     Archive ignored files in ~/.grove/recovery/ignored before removal"
+    print -r -- "  2. Run pre-rm hooks:"
+    run_hooks "pre-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" ||
+      print -r -- "     ${C_YELLOW}a pre-rm hook would stop the removal${C_RESET}"
+    print -r -- "  3. Remove the worktree folder and its git entry"
+    if [[ "$DELETE_BRANCH" == true && -n "$branch" ]]; then
+      print -r -- "  4. Delete branch: $branch"
+    else
+      print -r -- "  4. Keep the branch"
+    fi
+    print -r -- "  5. Run post-rm hooks:"
+    run_hooks "post-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" || true
+    print -r -- "  6. Restart Herd"
+    print -r -- ""
+    print -r -- "${C_DIM}Run without --dry-run to remove${C_RESET}"
+    return 0
   fi
 
   # The removal gate. Deliberately BEFORE the pre-rm hooks and before git
@@ -5201,6 +5578,7 @@ cmd_rm() {
   # would go — uncommitted changes, commits no remote has, a live agent session
   # — and the only way past it is to read that and confirm in person. --json
   # has no bypass: a script cannot accept a loss on anyone's behalf.
+  local accepted_removal_verdict=""
   if ! removal_gate "$wt_path"; then
     if [[ "$JSON_OUTPUT" == true ]]; then
       error_exit "REMOVAL_BLOCKED" "$REPLY" 6
@@ -5214,11 +5592,36 @@ cmd_rm() {
     local response
     read -r response
     [[ "$response" =~ ^[Yy]$ ]] || error_exit "INVALID_INPUT" "aborted by user" 2
+    accepted_removal_verdict="$REPLY"
+  fi
+
+  local archive_path='' archive_receipt='' recovery_output
+  if [[ "${KEEP_IGNORED:-false}" == true ]]; then
+    if ! recovery_output="$(bundled_ignored_archive save "$wt_path" 2>&1)"; then
+      error_exit "RECOVERY_FAILED" "$recovery_output" 5
+    fi
+    archive_receipt="${recovery_output%%$'\n'*}"
+    [[ "$recovery_output" != "$archive_receipt" ]] && archive_path="${recovery_output#*$'\n'}"
+    [[ -z "$archive_path" ]] || info "Ignored files archived to $archive_path"
   fi
 
   # Run pre-rm hooks
   if ! run_hooks "pre-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"; then
-    error_exit "HOOK_FAILED" "pre-rm hook failed, aborting" 5
+    error_exit "HOOK_FAILED" "pre-rm hook failed, aborting${archive_path:+. Ignored files saved to $archive_path}" 5
+  fi
+
+  # Hooks may create work or allow a new agent session to start. A previous
+  # verdict (including an interactive override) cannot approve a new loss.
+  if ! removal_gate "$wt_path"; then
+    # A live lease's "last seen HH:MM" ticks on by itself; that is not a new loss.
+    [[ -n "$accepted_removal_verdict" && "${REPLY//last seen [0-9][0-9]:[0-9][0-9]/}" == "${accepted_removal_verdict//last seen [0-9][0-9]:[0-9][0-9]/}" ]] ||
+      error_exit "REMOVAL_BLOCKED" "$REPLY${archive_path:+. Ignored files saved to $archive_path}" 6
+  fi
+
+  if [[ "${KEEP_IGNORED:-false}" == true ]]; then
+    if ! recovery_output="$(bundled_ignored_archive verify "$wt_path" "$archive_receipt" "$archive_path" 2>&1)"; then
+      error_exit "RECOVERY_FAILED" "$recovery_output${archive_path:+ Recovery archive: $archive_path}" 5
+    fi
   fi
 
   info "Removing worktree ${C_CYAN}$wt_path${C_RESET}"
@@ -5227,15 +5630,7 @@ cmd_rm() {
     # Capture status with '|| remove_status=$?' so a failing command substitution
     # does not abort the script under 'set -e' (a plain assignment would).
     remove_status=0
-    remove_output="$(git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
-    # A worktree locked by another tool (e.g. Supacode) refuses a single --force.
-    # With -f the user has asked to remove it regardless, so unlock and retry.
-    if (( remove_status != 0 )) && [[ "$remove_output" == *"locked working tree"* ]]; then
-      warn "Worktree is locked - unlocking and retrying..."
-      git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null || true
-      remove_status=0
-      remove_output="$(git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
-    fi
+    remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove --force "$wt_path" 2>&1)" || remove_status=$?
     if (( remove_status != 0 )); then
       # Handle "Directory not empty" caused by untracked files left in the worktree directory
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
@@ -5246,19 +5641,22 @@ cmd_rm() {
         if [[ -d "$wt_path" ]]; then
           error_exit "IO_ERROR" "cleanup failed, worktree directory still exists at '$wt_path'" 5
         fi
-        # Prune git worktree metadata now that the directory has been removed
-        git --git-dir="$git_dir" worktree prune 2>/dev/null || warn "Failed to prune git worktree metadata"
+        # Finish unregistering only this target if Git retained its entry.
+        if git --git-dir="$git_dir" worktree list --porcelain | grep -Fx "worktree $wt_path" >/dev/null; then
+          git --git-dir="$git_dir" worktree remove --force "$wt_path" ||
+            error_exit "GIT_ERROR" "could not unregister the removed worktree '$wt_path'" 4
+        fi
       else
-        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
+        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output${archive_path:+. Ignored files saved to $archive_path}" 4
       fi
     fi
   else
-    remove_output="$(git --git-dir="$git_dir" worktree remove "$wt_path" 2>&1)" || {
+    remove_output="$(LC_ALL=C git --git-dir="$git_dir" worktree remove "$wt_path" 2>&1)" || {
       if [[ "$remove_output" == *"Directory not empty"* && -d "$wt_path" ]]; then
         warn "Directory contains untracked files - use -f to force removal"
-        error_exit "GIT_ERROR" "worktree directory not empty" 4
+        error_exit "GIT_ERROR" "worktree directory not empty${archive_path:+. Ignored files saved to $archive_path}" 4
       else
-        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output" 4
+        error_exit "GIT_ERROR" "failed to remove worktree: $remove_output${archive_path:+. Ignored files saved to $archive_path}" 4
       fi
     }
   fi
@@ -5277,9 +5675,6 @@ cmd_rm() {
     fi
   fi
 
-  info "Pruning stale worktrees..."
-  git --git-dir="$git_dir" worktree prune
-
   # Run post-rm hooks
   run_hooks "post-rm" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
 
@@ -5295,7 +5690,8 @@ cmd_rm() {
     # so we report what was asked for, not a result we cannot verify.
     local _je_branch_deleted; _je_branch_deleted="$(to_json_bool "$branch_deleted")"
     local _je_db_requested; _je_db_requested="$(to_json_bool "$DROP_DB")"
-    format_json "{\"success\": true, \"repo\": \"$_je_repo\", \"branch\": \"$_je_branch\", \"path\": \"$_je_path\", \"branch_deleted\": $_je_branch_deleted, \"db_drop_requested\": $_je_db_requested}"
+    json_escape "$archive_path"; local archive_json="$REPLY"
+    format_json "{\"success\": true, \"repo\": \"$_je_repo\", \"branch\": \"$_je_branch\", \"path\": \"$_je_path\", \"ignored_archive\": \"$archive_json\", \"branch_deleted\": $_je_branch_deleted, \"db_drop_requested\": $_je_db_requested}"
   else
     ok "Worktree removed"
     print -r -- ""
@@ -5337,10 +5733,18 @@ cmd_move() {
   load_repo_config "$git_dir"
   local wt_path; wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
     error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+  if [[ -d "$wt_path/.git" && "${git_dir:A}" == "${wt_path:A}/.git" ]]; then
+    error_exit "WORKTREE_IN_USE" "cannot move the repository's primary checkout" 6
+  fi
   local wt_parent="${wt_path:h}"
   local old_site_name="${wt_path:t}"
   local new_wt_path="$wt_parent/$new_name"
   local new_site_name="$new_name"
+
+  if command -v herd >/dev/null 2>&1; then
+    grove_herd_site available "$new_site_name" "$new_wt_path" ||
+      error_exit "SITE_IN_USE" "cannot claim Herd site '$new_site_name'" 4
+  fi
 
   # Get old URL and database name for hooks
   local old_url; old_url="$(worktree_url "$repo" "$branch" "$wt_path")"
@@ -5349,7 +5753,13 @@ cmd_move() {
 
   ensure_bare_repo "$git_dir"
   [[ -d "$wt_path" ]] || error_exit "WORKTREE_NOT_FOUND" "worktree not found at '$wt_path'" 3
-  [[ ! -d "$new_wt_path" ]] || error_exit "WORKTREE_EXISTS" "destination already exists: '$new_wt_path'" 4
+  [[ ! -e "$new_wt_path" && ! -L "$new_wt_path" ]] || error_exit "WORKTREE_EXISTS" "destination already exists: '$new_wt_path'" 4
+
+  local current_link=""
+  if current_link="$(worktree_current_link_for "$wt_path")"; then
+    [[ "$FORCE" == true ]] || error_exit "WORKTREE_IN_USE" "worktree is selected by '$current_link'; switch the live site first or use -f" 6
+    warn "Moving the worktree will break the live-site link '$current_link'"
+  fi
 
   # Check if old site is secured
   local was_secured=false
@@ -5398,36 +5808,38 @@ cmd_move() {
   [[ -d "$new_wt_path" ]] || error_exit "IO_ERROR" "worktree move did not produce '$new_wt_path'" 5
   transaction_register _undo_worktree_move "$git_dir" "$new_wt_path" "$wt_path"
 
-  # Move succeeded — now retire the old Herd site (unsecure + clean nginx/certificates)
-  if [[ "$was_secured" == true ]]; then
-    info "Unsecuring old site ${C_CYAN}${old_site_name}.test${C_RESET}"
-    herd unsecure "$old_site_name" >/dev/null 2>&1 || true
-  fi
-  if command -v herd >/dev/null 2>&1; then
-    cleanup_herd_site "$old_site_name"
-  fi
-
-  # Re-secure new site if old was secured
-  if [[ "$was_secured" == true ]]; then
-    info "Securing new site ${C_CYAN}${new_site_name}.test${C_RESET}"
-    if ! herd secure "$new_site_name" >/dev/null 2>&1; then
-      warn "Could not secure new site - you may need to run: herd secure $new_site_name"
-    else
-      ok "Site secured"
-      # Registered after the move undo so rollback unsecures the new site first.
-      transaction_register _undo_herd_site "$new_site_name"
-    fi
-  fi
-
   # Calculate new URL (based on new directory name, not repo--branch pattern)
   local new_url="https://${new_site_name}.test"
   if [[ -n "$GROVE_URL_SUBDOMAIN" ]]; then
     new_url="https://${GROVE_URL_SUBDOMAIN}.${new_site_name}.test"
   fi
 
+  # The undo restores what .env held, which need not be the resolved $old_url
+  # (quoted values, a configured subdomain, a rejected URL).
+  local env_app_url=""
+  env_app_url="$(grep -m1 '^APP_URL=' "$new_wt_path/.env" 2>/dev/null)" || true
+
   # Update APP_URL in .env if it exists (line-anchored — preserves all other keys)
   if _update_env_app_url "$new_wt_path/.env" "$new_url"; then
     dim "  Updated APP_URL in .env"
+    # Runs before the move undo, so the file is still at the new path.
+    transaction_register _update_env_app_url "$new_wt_path/.env" "${env_app_url#APP_URL=}"
+  elif (( $? != 1 )); then
+    error_exit "IO_ERROR" "could not update APP_URL in '$new_wt_path/.env'" 5
+  fi
+
+  if command -v herd >/dev/null 2>&1 && grove_herd_site owned "$old_site_name" "$wt_path" 2>/dev/null; then
+    if [[ "$was_secured" == true ]]; then
+      grove_herd_site claim "$new_site_name" "$new_wt_path" ||
+        error_exit "SITE_IN_USE" "cannot claim Herd site '$new_site_name'" 4
+      transaction_register _undo_herd_site "$new_site_name" "$new_wt_path"
+      herd secure "$new_site_name" >/dev/null 2>&1 ||
+        error_exit "IO_ERROR" "could not secure '$new_site_name'" 5
+      unsecure_site "$old_site_name" "$wt_path" ||
+        error_exit "IO_ERROR" "could not retire '$old_site_name'" 5
+    else
+      cleanup_herd_site "$old_site_name" "$wt_path"
+    fi
   fi
 
   # Everything reversible has succeeded — commit so the registered undo steps do
@@ -5443,6 +5855,112 @@ cmd_move() {
   print -r -- "  ${C_DIM}Path:${C_RESET} ${C_CYAN}$new_wt_path${C_RESET}"
   print -r -- "  ${C_DIM}URL:${C_RESET}  ${C_CYAN}$new_url${C_RESET}"
   print -r -- ""
+}
+
+# cmd_lock / cmd_unlock — Mark a worktree so nothing removes it by mistake
+#
+# Uses Git's own worktree lock, so `grove rm` (any flags), Git's prune and other
+# worktree tools all refuse it until it is unlocked.
+cmd_lock() { _set_worktree_lock lock "$@"; }
+# `grove unlock <repo>` (no branch) still clears stale index.lock files: cmd_unlock.
+cmd_unlock_worktree() { _set_worktree_lock unlock "$@"; }
+
+_set_worktree_lock() {
+  local action="$1" repo="${2:-}" branch="${3:-}" reason="${4:-}"
+  [[ -n "$repo" && -n "$branch" ]] ||
+    error_exit "INVALID_INPUT" "Usage: grove lock <repo> <branch> [reason] | grove unlock <repo> <branch>" 2
+  validate_name "$repo" "repository"
+  validate_name "$branch" "branch"
+  local git_dir wt_path locked=false
+  git_dir="$(git_dir_for "$repo")"
+  wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
+    error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+
+  if worktree_lock_reason "$git_dir" "$wt_path"; then
+    locked=true
+  fi
+  if [[ "$action" == lock && "$locked" == false ]]; then
+    [[ -n "$reason" ]] || reason="Locked with grove on $(date +%Y-%m-%d)"
+    git --git-dir="$git_dir" worktree lock --reason "$reason" "$wt_path" 2>/dev/null ||
+      error_exit "GIT_ERROR" "could not lock '$wt_path' (the primary checkout cannot be locked)" 4
+    REPLY="$reason"
+  elif [[ "$action" == unlock && "$locked" == true ]]; then
+    git --git-dir="$git_dir" worktree unlock "$wt_path" 2>/dev/null ||
+      error_exit "GIT_ERROR" "could not unlock '$wt_path'" 4
+    REPLY=""
+  fi
+  # Locking a locked worktree (or unlocking an unlocked one) changes nothing and succeeds.
+  [[ "$action" == lock ]] && locked=true || locked=false
+
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    local je_repo je_branch je_path je_reason
+    json_escape "$REPLY"; je_reason="$REPLY"
+    json_escape "$repo"; je_repo="$REPLY"
+    json_escape "$branch"; je_branch="$REPLY"
+    json_escape "$wt_path"; je_path="$REPLY"
+    format_json "{\"success\": true, \"repo\": \"$je_repo\", \"branch\": \"$je_branch\", \"path\": \"$je_path\", \"locked\": $locked, \"lock_reason\": \"$je_reason\"}"
+  elif [[ "$locked" == true ]]; then
+    ok "Locked ${C_CYAN}$wt_path${C_RESET}${REPLY:+ ($REPLY)}"
+  else
+    ok "Unlocked ${C_CYAN}$wt_path${C_RESET}"
+  fi
+}
+
+# Registration indexes Git's existing common directory without changing its config or files.
+cmd_register() {
+  [[ $# -eq 1 && -d "$1" ]] || error_exit "INVALID_INPUT" "Usage: grove register <repository folder>" 2
+  local folder="${1:A}" common top repo registry
+  common="$(git -C "$folder" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+    error_exit "INVALID_INPUT" "the folder is not a Git repository" 2
+  common="${common:A}"
+  if [[ "$(git -C "$folder" rev-parse --is-bare-repository)" == true ]]; then
+    [[ "$folder" == "$common" ]] || error_exit "INVALID_INPUT" "select the bare repository root" 2
+  else
+    top="$(git -C "$folder" rev-parse --show-toplevel 2>/dev/null)" || error_exit "INVALID_INPUT" "select the repository root" 2
+    [[ "$folder" == "${top:A}" ]] || error_exit "INVALID_INPUT" "select the repository root" 2
+  fi
+  if [[ "${common:t}" == .git ]]; then repo="${common:h:t}"; else repo="${${common:t}%.git}"; fi
+  validate_name "$repo" "repository"
+  registry="$(git_dir_for "$repo")"
+  mkdir -p "$HERD_ROOT" || error_exit "IO_ERROR" "cannot open the repository registry" 5
+  if [[ ! "$registry" -ef "$common" ]]; then
+    # os.symlink fails atomically for any existing entry, including a directory.
+    python3 -I -c 'import os, sys; os.symlink(sys.argv[1], sys.argv[2])' "$common" "$registry" 2>/dev/null ||
+      [[ "$registry" -ef "$common" ]] || error_exit "REPO_EXISTS" "cannot register '$repo' at '$registry'; check for an existing entry" 3
+  fi
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    json_escape "$repo"; local name_json="$REPLY"
+    json_escape "$common"
+    format_json "{\"success\":true,\"repo\":\"$name_json\",\"path\":\"$REPLY\"}"
+  else
+    ok "Registered $repo"
+  fi
+}
+
+_clone_requested_worktree() {
+  local git_dir="$1" repo="$2" initial_branch="$3"
+  if git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$initial_branch"; then
+    info "Creating worktree for ${C_GREEN}$initial_branch${C_RESET}..."
+    cmd_add "$repo" "$initial_branch" "origin/$initial_branch"
+  else
+    # Prefer the configured DEFAULT_BASE (normalised to origin/<name>), then
+    # fall back to the conventional staging → main → master ladder.
+    local base_branch=""
+    local default_base_name="${DEFAULT_BASE#origin/}"
+    if [[ -n "$default_base_name" ]] && git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$default_base_name" 2>/dev/null; then
+      base_branch="origin/$default_base_name"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
+      base_branch="origin/staging"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
+      base_branch="origin/main"
+    elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
+      base_branch="origin/master"
+    else
+      error_exit "BRANCH_NOT_FOUND" "branch '$initial_branch' not found on remote and no default base branch available" 3
+    fi
+    info "Creating new branch ${C_GREEN}$initial_branch${C_RESET} from $base_branch..."
+    cmd_add "$repo" "$initial_branch" "$base_branch"
+  fi
 }
 
 # cmd_clone — Clone a repository as a bare repo and optionally create an initial worktree
@@ -5461,12 +5979,12 @@ cmd_clone() {
 
   local git_dir; git_dir="$(git_dir_for "$repo")"
 
-  [[ ! -d "$git_dir" ]] || error_exit "REPO_EXISTS" "bare repo already exists at '$git_dir'" 3
+  [[ ! -e "$git_dir" && ! -L "$git_dir" ]] || error_exit "REPO_EXISTS" "bare repo already exists at '$git_dir'" 3
 
   # For JSON output, capture errors and output structured response
   if [[ "$JSON_OUTPUT" == true ]]; then
     local clone_output clone_exit=0
-    clone_output=$(GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git clone --bare "$url" "$git_dir" 2>&1) || clone_exit=$?
+    clone_output=$(git clone --bare "$url" "$git_dir" 2>&1) || clone_exit=$?
 
     if [[ $clone_exit -ne 0 ]]; then
       json_escape "$repo"; local _je_repo="$REPLY"
@@ -5477,15 +5995,27 @@ cmd_clone() {
     fi
 
     # Configure fetch to get all branches
-    /usr/bin/git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+    git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
 
     # Fetch all branches (ignore errors for JSON - already cloned)
-    GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git --git-dir="$git_dir" fetch --all --prune 2>/dev/null || true
+    git --git-dir="$git_dir" fetch --all --prune 2>/dev/null || true
 
+    local created=true message="Repository cloned successfully"
+    if [[ -n "$initial_branch" ]]; then
+      if ( _clone_requested_worktree "$git_dir" "$repo" "$initial_branch" ) >&2 &&
+          [[ -n "$(resolve_worktree_path "$repo" "$initial_branch")" ]]; then
+        message="Repository cloned and worktree created for '$initial_branch'"
+      else
+        created=false
+        message="Repository cloned, but the initial worktree for '$initial_branch' could not be created"
+      fi
+    fi
     json_escape "$repo"; local _je_repo2="$REPLY"
     json_escape "$git_dir"; local _je_dir2="$REPLY"
-    print -r -- "{\"success\": true, \"repo\": \"$_je_repo2\", \"path\": \"$_je_dir2\", \"message\": \"Repository cloned successfully\"}"
-    return 0
+    json_escape "$message"
+    print -r -- "{\"success\": $created, \"repo\": \"$_je_repo2\", \"path\": \"$_je_dir2\", \"message\": \"$REPLY\"}"
+    [[ "$created" == true ]]
+    return $?
   fi
 
   # Non-JSON output (original behaviour)
@@ -5496,14 +6026,14 @@ cmd_clone() {
   transaction_start
 
   info "Cloning ${C_CYAN}$url${C_RESET} as bare repo..."
-  GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git clone --bare "$url" "$git_dir"
+  git clone --bare "$url" "$git_dir"
   transaction_register _undo_clone "$git_dir"
 
   # Configure fetch to get all branches
-  /usr/bin/git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+  git --git-dir="$git_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
 
   info "Fetching all branches..."
-  with_retry 3 env GIT_SSH_COMMAND="/usr/bin/ssh" /usr/bin/git --git-dir="$git_dir" fetch --all --prune || \
+  with_retry 3 git --git-dir="$git_dir" fetch --all --prune || \
     error_exit "GIT_ERROR" "failed to fetch branches after 3 attempts" 4
 
   # Bare repo is complete — commit so the clone survives even if a later
@@ -5513,40 +6043,17 @@ cmd_clone() {
   print -r -- ""
   ok "Bare repo created at ${C_CYAN}$git_dir${C_RESET}"
 
-  # If specific branch requested, create worktree for it
   if [[ -n "$initial_branch" ]]; then
-    print -r -- ""
-    if /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$initial_branch"; then
-      info "Creating worktree for ${C_GREEN}$initial_branch${C_RESET}..."
-      cmd_add "$repo" "$initial_branch" "origin/$initial_branch"
-    else
-      # Prefer the configured DEFAULT_BASE (normalised to origin/<name>), then
-      # fall back to the conventional staging → main → master ladder.
-      local base_branch=""
-      local default_base_name="${DEFAULT_BASE#origin/}"
-      if [[ -n "$default_base_name" ]] && /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/$default_base_name" 2>/dev/null; then
-        base_branch="origin/$default_base_name"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
-        base_branch="origin/staging"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
-        base_branch="origin/main"
-      elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
-        base_branch="origin/master"
-      else
-        error_exit "BRANCH_NOT_FOUND" "branch '$initial_branch' not found on remote and no default base branch available" 3
-      fi
-      info "Creating new branch ${C_GREEN}$initial_branch${C_RESET} from $base_branch..."
-      cmd_add "$repo" "$initial_branch" "$base_branch"
-    fi
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
+    _clone_requested_worktree "$git_dir" "$repo" "$initial_branch"
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/staging"; then
     print -r -- ""
     info "Found staging branch - creating worktree..."
     cmd_add "$repo" "staging" "origin/staging"
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/main"; then
     print -r -- ""
     info "Found main branch - creating worktree..."
     cmd_add "$repo" "main" "origin/main"
-  elif /usr/bin/git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
+  elif git --git-dir="$git_dir" show-ref --quiet "refs/remotes/origin/master"; then
     print -r -- ""
     info "Found master branch - creating worktree..."
     cmd_add "$repo" "master" "origin/master"
@@ -5558,7 +6065,7 @@ cmd_clone() {
   notify "grove clone" "Repository $repo cloned successfully"
 }
 
-# cmd_fresh — Refresh a worktree by running migrate:fresh, npm ci, and build
+# cmd_fresh — Refresh a worktree's dependencies and assets, preserving databases
 cmd_fresh() {
   local repo="${1:-}"; local branch="${2:-}"
 
@@ -5595,29 +6102,10 @@ cmd_fresh() {
   print -r -- "${C_BOLD}Refreshing ${C_CYAN}$repo${C_RESET} / ${C_MAGENTA}$branch${C_RESET}"
   print -r -- ""
 
-  # Run migrate:fresh --seed (with confirmation unless forced). Declining
-  # skips only the database step; npm ci and the build below still run.
+  # Laravel may select a different database through cached configuration,
+  # connection URLs or environment overrides. A sidecar cannot authorise a reset.
   if [[ -f "artisan" ]]; then
-    local run_migrate=true
-    if [[ "$FORCE" == false ]]; then
-      warn "This will DROP ALL TABLES in the database!"
-      print -n "${C_YELLOW}Continue with migrate:fresh? [y/N]${C_RESET} "
-      local response
-      read -r response
-      if [[ ! "$response" =~ ^[Yy]$ ]]; then
-        warn "Skipping migrate:fresh"
-        run_migrate=false
-      fi
-    fi
-
-    if [[ "$run_migrate" == true ]]; then
-      info "Running migrate:fresh --seed..."
-      if php artisan migrate:fresh --seed; then
-        ok "Database refreshed"
-      else
-        warn "migrate:fresh --seed failed"
-      fi
-    fi
+    dim "  Database preserved; fresh refreshes dependencies and assets only"
   fi
 
   # Run npm ci
@@ -5626,14 +6114,14 @@ cmd_fresh() {
     if npm ci; then
       ok "npm dependencies installed"
     else
-      warn "npm ci failed"
+      error_exit "COMMAND_FAILED" "npm ci failed" 5
     fi
 
     info "Running npm run build..."
     if npm run build; then
       ok "Assets built"
     else
-      warn "npm run build failed"
+      error_exit "COMMAND_FAILED" "npm run build failed" 5
     fi
   fi
 
@@ -5653,7 +6141,7 @@ cmd_fresh() {
 #
 # Args: $1 = git_dir, $2 = repo, $3 = new_container, $4 = wt_path, $5 = branch
 # Returns: 0 = migrated, 2 = skipped (already migrated / not old layout),
-#          1 = attempted but failed or destination exists (count as neither).
+#          1 = attempted but failed or destination exists.
 _restructure_migrate_one() {
   local git_dir="$1" repo="$2" new_container="$3" wt_path="$4" branch="$5"
   local folder="${wt_path:t}"
@@ -5675,9 +6163,19 @@ _restructure_migrate_one() {
   local new_site_name; new_site_name="$(site_name_for "$repo" "$branch")"
   local new_path="$new_container/$new_site_name"
 
-  if [[ -d "$new_path" ]]; then
+  if [[ -e "$new_path" || -L "$new_path" || -L "$new_container" ]]; then
     warn "Cannot migrate $branch: destination already exists at $new_path"
     return 1
+  fi
+
+  local current_link
+  if current_link="$(worktree_current_link_for "$wt_path")"; then
+    warn "Cannot migrate $branch while '$current_link' selects it. Switch the live site first."
+    return 1
+  fi
+
+  if command -v herd >/dev/null 2>&1; then
+    grove_herd_site available "$new_site_name" "$new_path" || return 1
   fi
 
   info "Migrating: ${C_MAGENTA}$branch${C_RESET}"
@@ -5695,14 +6193,20 @@ _restructure_migrate_one() {
 
   # Update Herd site (unsecure old, secure new) and rewrite APP_URL in .env
   if command -v herd >/dev/null 2>&1; then
-    herd unsecure "$folder" 2>/dev/null || true
-    herd secure "$new_site_name" 2>/dev/null || true
+    grove_herd_site claim "$new_site_name" "$new_path" || return 1
+    herd secure "$new_site_name" 2>/dev/null || return 1
+    if grove_herd_site owned "$folder" "$wt_path" 2>/dev/null; then
+      unsecure_site "$folder" "$wt_path" || return 1
+    fi
     dim "  Updated Herd SSL for $new_site_name"
 
     # Update APP_URL in .env if it exists (line-anchored — preserves all other keys)
     local new_url="https://${new_site_name}.test"
     if _update_env_app_url "$new_path/.env" "$new_url"; then
       dim "  Updated APP_URL in .env"
+    elif (( $? != 1 )); then
+      warn "  Could not update APP_URL in '$new_path/.env'"
+      return 1
     fi
   fi
 
@@ -5737,7 +6241,7 @@ cmd_restructure() {
   local out; out="$(git --git-dir="$git_dir" worktree list --porcelain 2>/dev/null)" || error_exit "GIT_ERROR" "failed to list worktrees" 4
 
   local wt_path="" branch=""
-  local -i migrated=0 skipped=0
+  local -i migrated=0 skipped=0 failed=0
   local line="" migrate_rc=0
   while IFS= read -r line; do
     if [[ -z "$line" ]]; then
@@ -5748,6 +6252,7 @@ cmd_restructure() {
         case "$migrate_rc" in
           0) migrated+=1 ;;
           2) skipped+=1 ;;
+          *) failed+=1 ;;
         esac
       fi
       wt_path=""
@@ -5766,10 +6271,15 @@ cmd_restructure() {
     case "$migrate_rc" in
       0) migrated+=1 ;;
       2) skipped+=1 ;;
+      *) failed+=1 ;;
     esac
   fi
 
   print -r -- ""
+  if (( failed > 0 )); then
+    warn "Migration finished: $migrated migrated, $skipped skipped, $failed failed"
+    return 1
+  fi
   ok "Migration complete: ${C_GREEN}$migrated${C_RESET} migrated, ${C_DIM}$skipped${C_RESET} skipped"
   print -r -- ""
 }
@@ -5797,7 +6307,7 @@ cmd_fetch() {
 
   # Auto-detect from the current directory, matching pull/sync — running
   # `grove fetch` inside a worktree should mean "this repo".
-  if [[ -z "$repo" ]] && detect_current_worktree; then
+  if [[ -z "$repo" ]] && detect_current_worktree --allow-detached; then
     repo="$DETECTED_REPO"
     [[ "$JSON_OUTPUT" == true ]] || dim "  Detected: $repo"
   fi
@@ -5819,6 +6329,23 @@ cmd_fetch() {
 
   [[ "$JSON_OUTPUT" == true ]] || ok "Fetched $repo"
   return 0
+}
+
+# Only unwind a rebase started by this pull. A pre-existing rebase belongs to the user.
+_pull_rebase() {
+  local wt="$1" admin rc
+  shift
+  admin="$(git -C "$wt" rev-parse --absolute-git-dir)" || return 1
+  if [[ -d "$admin/rebase-merge" || -d "$admin/rebase-apply" ]]; then
+    print -r -- "A rebase is already in progress" >&2
+    return 1
+  fi
+  LC_ALL=C git -C "$wt" "$@" && return 0
+  rc=$?
+  if [[ -d "$admin/rebase-merge" || -d "$admin/rebase-apply" ]]; then
+    git -C "$wt" rebase --abort || print -r -- "Could not abort the failed rebase" >&2
+  fi
+  return $rc
 }
 
 # cmd_pull — Pull latest changes for a single worktree with rebase
@@ -5853,28 +6380,26 @@ cmd_pull() {
 
   load_repo_config "$git_dir"
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
-  local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" ||
-    error_exit "DATABASE_UNKNOWN" "cannot determine database for '$branch'; record its database in grove-database or DB_DATABASE in .env before continuing" 5
+  # Unknown is fine here: an agent worktree may have no database of its own.
+  # The name only feeds post-pull hooks, which skip_hooks_without_database guards.
+  local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" || db_name=""
 
   # Capture pull output and exit code for JSON support
-  local pull_output pull_exit_code=0
+  local pull_output pull_exit_code=0 before_sha=""
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    before_sha="$(git -C "$wt_path" rev-parse --verify HEAD)" || return 4
+  fi
   [[ "$JSON_OUTPUT" != true ]] && info "Pulling latest changes in ${C_MAGENTA}$branch${C_RESET}..."
-  pull_output="$(git -C "$wt_path" pull --rebase 2>&1)" || pull_exit_code=$?
+  pull_output="$(_pull_rebase "$wt_path" pull --rebase 2>&1)" || pull_exit_code=$?
 
   if [[ "$JSON_OUTPUT" == true ]]; then
     local already_up_to_date=false conflicts=false commits_pulled=0
 
-    if [[ "$pull_output" == *"Already up to date"* ]]; then
-      already_up_to_date=true
-    elif (( pull_exit_code != 0 )) && [[ "$pull_output" == *"CONFLICT"* ]]; then
+    if (( pull_exit_code == 0 )); then
+      [[ "$before_sha" == "$(git -C "$wt_path" rev-parse HEAD)" ]] && already_up_to_date=true
+      commits_pulled="$(git -C "$wt_path" rev-list --count "$before_sha..@{upstream}" 2>/dev/null)" || commits_pulled=0
+    elif [[ "$pull_output" == *"CONFLICT"* ]]; then
       conflicts=true
-    fi
-
-    # Extract commit count from "Updating abc123..def456" in pull output
-    if [[ "$pull_output" =~ Updating\ ([a-f0-9]+)\.\.([a-f0-9]+) ]]; then
-      local from_sha="${match[1]}"
-      local to_sha="${match[2]}"
-      commits_pulled="$(git -C "$wt_path" rev-list --count "$from_sha".."$to_sha" 2>/dev/null)" || commits_pulled=0
     fi
 
     local success_bool; [[ $pull_exit_code -eq 0 ]] && success_bool="true" || success_bool="false"
@@ -5883,7 +6408,8 @@ cmd_pull() {
 
     # Run post-pull hooks even for JSON output (only on success)
     if (( pull_exit_code == 0 )); then
-      run_hooks "post-pull" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" >/dev/null 2>&1
+      skip_hooks_without_database "post-pull" "$repo" "$branch" "$db_name" ||
+        run_hooks "post-pull" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" >/dev/null 2>&1
     fi
     # Normalise the failure exit to grove's curated GIT_ERROR code (4) so JSON and text
     # modes agree; raw git status (often 1) is meaningless to callers. Keep 0 on success.
@@ -5900,7 +6426,8 @@ cmd_pull() {
   ok "Pull complete"
 
   # Run post-pull hooks
-  run_hooks "post-pull" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
+  skip_hooks_without_database "post-pull" "$repo" "$branch" "$db_name" ||
+    run_hooks "post-pull" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
 }
 
 # cmd_pull_all — Pull latest changes for all worktrees in a repository in parallel
@@ -5990,8 +6517,8 @@ _pull_all_for_repo() {
   [[ "$max_jobs" =~ ^[1-9][0-9]*$ ]] || max_jobs=4
   local wt_path wt_branch
   for wt_entry in "${worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    wt_branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    wt_branch="${wt_entry#*$'\0'}"
 
     # Sliding window: before starting job idx, wait for job idx - max_jobs.
     (( idx >= max_jobs )) && { wait "${pids[idx - max_jobs + 1]}" 2>/dev/null || true; }
@@ -6015,7 +6542,7 @@ _pull_all_for_repo() {
         commits_pulled="$(git -C "$wt_path" rev-list --count 'HEAD..@{upstream}' 2>/dev/null)" || commits_pulled=0
         # No upstream argument: rebase then uses the configured upstream with
         # --fork-point, as `git pull --rebase` does.
-        pull_output="$(git -C "$wt_path" rebase 2>&1)" || pull_exit_code=$?
+        pull_output="$(_pull_rebase "$wt_path" rebase 2>&1)" || pull_exit_code=$?
         # Drop rebase's progress redraws (CR and "erase line" escapes).
         pull_output="${pull_output//$'\e'\[K/}"
         pull_output="${pull_output//$'\r'/}"
@@ -6058,7 +6585,7 @@ _pull_all_for_repo() {
     local result_data result_status already_up commits msg success _je_branch
     idx=0
     for wt_entry in "${worktrees[@]}"; do
-      wt_branch="${wt_entry##*|}"
+      wt_branch="${wt_entry#*$'\0'}"
       json_escape "$wt_branch"; _je_branch="$REPLY"
       if [[ ! -f "$tmpdir/$idx" ]]; then
         # No result file: the job died before recording its outcome. Emit an explicit
@@ -6112,7 +6639,7 @@ _pull_all_for_repo() {
   local result_data result_status
   idx=0
   for wt_entry in "${worktrees[@]}"; do
-    wt_branch="${wt_entry##*|}"
+    wt_branch="${wt_entry#*$'\0'}"
     if [[ -f "$tmpdir/$idx" ]]; then
       result_data="$(cat "$tmpdir/$idx")"
       # Parse JSON using pure Zsh (zero subprocess spawns)
@@ -6177,8 +6704,8 @@ cmd_sync() {
   [[ -d "$wt_path" ]] || die_wt_not_found "$repo" "$wt_path"
 
   local app_url; app_url="$(worktree_url "$repo" "$branch" "$wt_path")"
-  local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" ||
-    error_exit "DATABASE_UNKNOWN" "cannot determine database for '$branch'; record its database in grove-database or DB_DATABASE in .env before continuing" 5
+  # As in cmd_pull: unknown only matters to post-sync hooks, which are guarded.
+  local db_name; db_name="$(db_name_for "$repo" "$branch" "$wt_path")" || db_name=""
 
   # Use provided base, or the worktree's configured base, or default
   [[ -n "$base" ]] || base="$(worktree_base_for "$wt_path" "$DEFAULT_BASE")"
@@ -6187,7 +6714,8 @@ cmd_sync() {
   validate_git_ref "$base" "base ref"
 
   [[ "$JSON_OUTPUT" != true ]] && info "Fetching latest..."
-  git --git-dir="$git_dir" fetch --all --prune --quiet 2>/dev/null || { [[ "$JSON_OUTPUT" != true ]] && warn "Fetch failed (continuing with local refs)"; }
+  git --git-dir="$git_dir" fetch --all --prune --quiet ||
+    error_exit "GIT_ERROR" "fetch failed. Sync stopped before rebasing onto stale refs" 4
 
   # Check for uncommitted changes
   if [[ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]]; then
@@ -6203,7 +6731,7 @@ cmd_sync() {
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then
     local sync_output sync_exit_code=0
-    sync_output="$(git -C "$wt_path" rebase "$base" 2>&1)" || sync_exit_code=$?
+    sync_output="$(LC_ALL=C git -C "$wt_path" rebase "$base" 2>&1)" || sync_exit_code=$?
 
     local conflicts=false commits_rebased=0
 
@@ -6229,7 +6757,8 @@ cmd_sync() {
 
     # Run post-sync hooks even for JSON output (only on success)
     if (( sync_exit_code == 0 )); then
-      run_hooks "post-sync" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" >/dev/null 2>&1
+      skip_hooks_without_database "post-sync" "$repo" "$branch" "$db_name" ||
+        run_hooks "post-sync" "$repo" "$branch" "$wt_path" "$app_url" "$db_name" >/dev/null 2>&1
     fi
     # Normalise the failure exit to grove's curated GIT_ERROR code (4) so JSON and text
     # modes agree; raw git status (often 1) is meaningless to callers. Keep 0 on success.
@@ -6247,7 +6776,8 @@ cmd_sync() {
   ok "Sync complete"
 
   # Run post-sync hooks
-  run_hooks "post-sync" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
+  skip_hooks_without_database "post-sync" "$repo" "$branch" "$db_name" ||
+    run_hooks "post-sync" "$repo" "$branch" "$wt_path" "$app_url" "$db_name"
 }
 
 # cmd_prune — Prune stale worktree references and optionally delete merged branches
@@ -6291,7 +6821,7 @@ cmd_prune() {
     parallel_run _prune_all_results "${operations[@]}" || true
 
     notify "grove prune" "Completed: $_prune_success success, $_prune_failed failed"
-    (( _prune_failed == 0 ))
+    return $(( _prune_failed == 0 ? 0 : 1 ))
   fi
 
   # Single repo mode
@@ -6301,19 +6831,6 @@ cmd_prune() {
 
   local git_dir; git_dir="$(git_dir_for "$repo")"
   ensure_bare_repo "$git_dir"
-
-  # Prune stale worktrees and capture output. Force LC_ALL=C so the verbose output
-  # stays in English — we screen-scrape "Removing" below to count pruned refs, and a
-  # localised git would silently report zero on non-English systems.
-  [[ "$JSON_OUTPUT" != true ]] && info "Pruning stale worktrees..."
-  local prune_output; prune_output="$(LC_ALL=C git --git-dir="$git_dir" worktree prune -v 2>&1)" || true
-  local stale_refs_pruned=0
-  if [[ -n "$prune_output" ]]; then
-    # Count "Removing …" lines in zsh (no print | grep pipeline).
-    local -a prune_lines=("${(@f)prune_output}")
-    stale_refs_pruned=${#${(M)prune_lines:#*Removing*}}
-  fi
-  [[ "$JSON_OUTPUT" != true ]] && [[ -n "$prune_output" ]] && print -r -- "$prune_output"
 
   # Determine the base branch to compare against: the repo's configured base, with
   # sensible fallbacks. Avoids hardcoding origin/staging on main-based repos.
@@ -6331,7 +6848,26 @@ cmd_prune() {
 
   # Get clean merged-branch names (no '* '/'+ ' markers), excluding protected branches
   # by exact name (is_protected_branch), not a loose substring grep.
-  local merged_raw; merged_raw="$(git --git-dir="$git_dir" branch --merged "$base" --format='%(refname:short)' 2>/dev/null)" || merged_raw=""
+  local base_ref head_ref
+  base_ref="$(git --git-dir="$git_dir" rev-parse --symbolic-full-name --verify "$base")" ||
+    error_exit "GIT_ERROR" "cannot resolve comparison base '$base'" 4
+  head_ref="$(git --git-dir="$git_dir" symbolic-ref -q HEAD)" || head_ref=""
+  local merged_raw; merged_raw="$(git --git-dir="$git_dir" branch --merged "$base" --format='%(refname:short)' 2>/dev/null)" ||
+    error_exit "GIT_ERROR" "cannot list branches merged into '$base'" 4
+
+  # Prune stale worktrees and capture output. Force LC_ALL=C so the verbose output
+  # stays in English — we screen-scrape "Removing" below to count pruned refs, and a
+  # localised git would silently report zero on non-English systems.
+  [[ "$JSON_OUTPUT" != true ]] && info "Pruning stale worktrees..."
+  local prune_output; prune_output="$(LC_ALL=C git --git-dir="$git_dir" worktree prune -v 2>&1)" || true
+  local stale_refs_pruned=0
+  if [[ -n "$prune_output" ]]; then
+    # Count "Removing …" lines in zsh (no print | grep pipeline).
+    local -a prune_lines=("${(@f)prune_output}")
+    stale_refs_pruned=${#${(M)prune_lines:#*Removing*}}
+  fi
+  [[ "$JSON_OUTPUT" != true ]] && [[ -n "$prune_output" ]] && print -r -- "$prune_output"
+
   local merged="" nl=$'\n'
   local branch_line
   while IFS= read -r branch_line; do
@@ -6339,6 +6875,7 @@ cmd_prune() {
     branch_line="${branch_line#"${branch_line%%[![:space:]]*}"}"
     branch_line="${branch_line%"${branch_line##*[![:space:]]}"}"
     [[ -n "$branch_line" ]] || continue
+    [[ "refs/heads/$branch_line" == "$base_ref" || "refs/heads/$branch_line" == "$head_ref" ]] && continue
     is_protected_branch "$branch_line" && continue
     # $'\n' stays literal inside "${…:+…}", so join with a newline variable.
     merged+="${merged:+$nl}$branch_line"
@@ -6543,7 +7080,7 @@ cmd_diff() {
 
   # Get stats
   local commits; commits="$(git -C "$wt_path" rev-list --count "$base"..HEAD 2>/dev/null)" || commits="?"
-  local files; files="$(git -C "$wt_path" diff --stat "$base"..HEAD 2>/dev/null | tail -1)" || files=""
+  local files; files="$(git -C "$wt_path" diff --stat "$base"...HEAD 2>/dev/null | tail -1)" || files=""
 
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then
@@ -6565,11 +7102,11 @@ cmd_diff() {
   print -r -- ""
 
   # Show the diff
-  git -C "$wt_path" diff "$base"..HEAD --stat
+  git -C "$wt_path" diff "$base"...HEAD --stat
 
   print -r -- ""
-  dim "  For full diff: git -C \"$wt_path\" diff $base..HEAD"
-  dim "  For patch:     git -C \"$wt_path\" diff $base..HEAD > changes.patch"
+  dim "  For full diff: git -C \"$wt_path\" diff ${base}...HEAD"
+  dim "  For patch:     git -C \"$wt_path\" diff ${base}...HEAD > changes.patch"
   print -r -- ""
 }
 
@@ -6621,6 +7158,9 @@ cmd_summary() {
 
   local counts; counts="$(get_ahead_behind "$wt_path" "$base")"
   local ahead="${counts%% *}" behind="${counts##* }"
+  if [[ "$JSON_OUTPUT" == true && ( "$ahead" != <-> || "$behind" != <-> ) ]]; then
+    error_exit "GIT_ERROR" "cannot determine commit counts for '$branch' against '$base'" 4
+  fi
 
   local st; st="$(git -C "$wt_path" status --porcelain 2>/dev/null || true)"
   local change_count=0 staged=0 modified=0 untracked=0
@@ -6638,8 +7178,8 @@ cmd_summary() {
   # so the totals reuse them rather than running rev-list twice more.
   local ahead_total="$ahead" behind_total="$behind"
 
-  local shortstat; shortstat="$(git -C "$wt_path" diff --shortstat --no-color "$base"..HEAD 2>/dev/null || true)"
-  local diffstat; diffstat="$(git -C "$wt_path" diff --stat --no-color "$base"..HEAD 2>/dev/null || true)"
+  local shortstat; shortstat="$(git -C "$wt_path" diff --shortstat --no-color "$base"...HEAD 2>/dev/null || true)"
+  local diffstat; diffstat="$(git -C "$wt_path" diff --stat --no-color "$base"...HEAD 2>/dev/null || true)"
 
   # JSON output mode
   if [[ "$JSON_OUTPUT" == true ]]; then
@@ -6980,6 +7520,14 @@ resolve_repo_arg() {
 }
 
 # cmd_code — Open a worktree in the configured editor
+editor_arguments() {
+  if command -v -- "$DEFAULT_EDITOR" >/dev/null 2>&1; then
+    reply=("$DEFAULT_EDITOR")
+  else
+    reply=("${(@Q)${(z)DEFAULT_EDITOR}}")
+  fi
+}
+
 cmd_code() {
   local repo="${1:-}"; local branch="${2:-}"
 
@@ -7017,21 +7565,22 @@ cmd_code() {
     error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
   [[ -d "$wt_path" ]] || die_wt_not_found "$repo" "$wt_path"
 
-  local editor="$DEFAULT_EDITOR"
+  local -a reply
+  editor_arguments
 
   # Detect available editor
-  if ! command -v "$editor" >/dev/null 2>&1; then
+  if ! command -v -- "${reply[1]}" >/dev/null 2>&1; then
     if command -v cursor >/dev/null 2>&1; then
-      editor="cursor"
+      reply=(cursor)
     elif command -v code >/dev/null 2>&1; then
-      editor="code"
+      reply=(code)
     else
       error_exit "IO_ERROR" "no editor found, install VS Code or Cursor, or set GROVE_EDITOR" 5
     fi
   fi
 
-  info "Opening in ${C_BOLD}$editor${C_RESET}..."
-  "$editor" "$wt_path"
+  info "Opening in ${C_BOLD}${(j: :)reply}${C_RESET}..."
+  "${reply[@]}" "$wt_path"
 }
 
 # cmd_open — Open a worktree's URL in the default browser
@@ -7163,17 +7712,23 @@ cmd_switch() {
   # Resolve the URL (shared with open): .env APP_URL when valid, else url_for
   local url; url="$(worktree_url "$repo" "$branch" "$wt_path")"
 
+  # Unknown is fine here: switching never touches a database. The name only
+  # feeds post-switch hooks, which skip_hooks_without_database guards.
+  local db_name; db_name="$(worktree_database_for "$repo" "$branch" "$wt_path")" || db_name=""
+
   # Print path for cd (user can use: cd "$(grove switch ...)")
   print -r -- "$wt_path"
 
   # Run post-switch hooks (updates -current symlink, restarts services, etc.)
   # Hook output goes to stderr so it doesn't interfere with path output for cd
-  run_hooks "post-switch" "$repo" "$branch" "$wt_path" "$url" "" >&2
+  skip_hooks_without_database "post-switch" "$repo" "$branch" "$db_name" ||
+    run_hooks "post-switch" "$repo" "$branch" "$wt_path" "$url" "$db_name" >&2
 
   # Open in editor (fully detached from subshell)
-  local editor="$DEFAULT_EDITOR"
-  if command -v "$editor" >/dev/null 2>&1; then
-    (nohup "$editor" "$wt_path" >/dev/null 2>&1 &)
+  local -a reply
+  editor_arguments
+  if command -v -- "${reply[1]}" >/dev/null 2>&1; then
+    (nohup "${reply[@]}" "$wt_path" >/dev/null 2>&1 &)
   fi
 
   # Open in browser (fully detached from subshell)
@@ -7223,6 +7778,12 @@ cmd_exec() {
 #   $5 - repository name
 _display_worktree() {
   local idx="$1" wt_path="$2" branch="$3" head="$4" repo="$5"
+  local base; base="$(worktree_base_for "$wt_path")"
+  local observed_head='' observed_base=''
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    observed_head="$(git -C "$wt_path" rev-parse --verify HEAD 2>/dev/null)" || observed_head=''
+    observed_base="$(git -C "$wt_path" rev-parse --verify "$base^{commit}" 2>/dev/null)" || observed_base=''
+  fi
   local folder="${wt_path:t}"
   # Detached worktrees arrive with the "(detached)" sentinel as their branch.
   # Normalise to an empty branch + a HEAD ref so downstream branch logic skips
@@ -7263,12 +7824,19 @@ _display_worktree() {
   else
     # Fallback to direct git calls
     sha="$(git -C "$wt_path" rev-parse --short HEAD 2>/dev/null || true)"
-    local st="$(git -C "$wt_path" status --porcelain 2>/dev/null || true)"
+    local st status_unknown=false
+    if ! st="$(git_status_bounded "$wt_path" --porcelain 2>/dev/null)" && [[ -e "$wt_path/.git" ]]; then status_unknown=true; fi
     state_icon="●"
     state_color="$C_GREEN"
     state_text="clean"
 
-    if [[ -n "$st" ]]; then
+    if [[ "$status_unknown" == true ]]; then
+      # An unread worktree must never pass as clean; JSON's dirty is a plain boolean.
+      state_icon="?"
+      state_color="$C_YELLOW"
+      state_text="status unknown"
+      dirty=true
+    elif [[ -n "$st" ]]; then
       local changes="$(count_lines "$st")"
       state_icon="◐"
       state_color="$C_YELLOW"
@@ -7293,6 +7861,13 @@ _display_worktree() {
     fi
   fi
 
+  # Git's worktree lock (`grove lock`): removal is refused until it is unlocked.
+  local locked=false lock_reason=""
+  if worktree_lock_reason "$(git_dir_for "$repo")" "$wt_path"; then
+    locked=true
+    lock_reason="$REPLY"
+  fi
+
   # Calculate health score
   local health_result; health_result="$(calculate_health_score "$wt_path")"
   local health_grade="${health_result%%|*}"
@@ -7313,15 +7888,26 @@ _display_worktree() {
     last_accessed="$(get_last_accessed_iso "$wt_path")"
 
     # Derive merge status from health issues (avoids duplicate is_branch_merged
-    # call). Unknown (base ref unresolved) stays false: the contract is boolean.
+    # call). Unknown comparisons remain JSON null.
     if [[ ",$health_issues," != *",unmerged,"* && ",$health_issues," != *",merge-unknown,"* ]]; then
       merged=true
     fi
 
-    # Check if branch is stale (configurable commits behind base)
-    if [[ "$(is_branch_stale "$wt_path" "$DEFAULT_BASE" "${GROVE_STALE_THRESHOLD:-50}")" == "true" ]]; then
-      stale=true
+    [[ ",$health_issues," == *",merge-unknown,"* ]] && merged=null
+    stale="$(is_branch_stale "$wt_path" "$base" "${GROVE_STALE_THRESHOLD:-50}")"
+    local behind_base; behind_base="$(get_commits_behind "$wt_path" "$base")"
+    [[ "$behind_base" == "$GROVE_UNKNOWN" ]] && behind_base=null
+    local base_sha head_sha checked_at
+    base_sha="$(git -C "$wt_path" rev-parse --verify "$base^{commit}" 2>/dev/null)" || base_sha=''
+    head_sha="$(git -C "$wt_path" rev-parse --verify HEAD 2>/dev/null)" || head_sha=''
+    if [[ -z "$head_sha" || -z "$base_sha" || "$head_sha" != "$observed_head" || "$base_sha" != "$observed_base" ]]; then
+      merged=null stale=null behind_base=null
+      health_grade='?' health_score=0
     fi
+    checked_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    json_escape "$base"; local je_base="$REPLY"
+    local comparison="\"base_ref\":\"$je_base\",\"base_sha\":\"$base_sha\",\"head_sha\":\"$head_sha\",\"behind_base\":$behind_base,\"behind_threshold\":${GROVE_STALE_THRESHOLD:-50},\"checked_at\":\"$checked_at\""
+
 
     # Build JSON with new fields
     json_escape "$wt_path"; local _je_path="$REPLY"
@@ -7342,6 +7928,8 @@ _display_worktree() {
     json_item+="\"ahead\": $ahead_json, "
     json_item+="\"behind\": $behind_json, "
     json_item+="\"mismatch\": $mismatch, "
+    json_escape "$lock_reason"
+    json_item+="\"locked\": $locked, \"lock_reason\": \"$REPLY\", "
     json_item+="\"health_grade\": \"$health_grade\", "
     json_item+="\"health_score\": $health_score, "
     # New fields for Phase 2/3
@@ -7351,7 +7939,7 @@ _display_worktree() {
       json_item+="\"lastAccessed\": null, "
     fi
     json_item+="\"merged\": $merged, "
-    json_item+="\"stale\": $stale"
+    json_item+="\"stale\": $stale, $comparison"
     json_item+="}"
 
     REPLY="$json_item"
@@ -7374,9 +7962,10 @@ _display_worktree() {
     fi
     print -r -- "    ${C_DIM}url${C_RESET}     ${C_BLUE}$url${C_RESET}"
     print -r -- "    ${C_DIM}cd${C_RESET}      ${C_DIM}cd ${(q)wt_path}${C_RESET}"
+    [[ "$locked" == true ]] && print -r -- "    ${C_DIM}locked${C_RESET}  ${C_YELLOW}yes${C_RESET}${lock_reason:+ ${C_DIM}($lock_reason)${C_RESET}}"
     if [[ "$mismatch" == true ]]; then
       print -r -- "    ${C_RED}MISMATCH${C_RESET} Directory name doesn't match branch!"
-      print -r -- "      ${C_DIM}Expected:${C_RESET} ${repo}--${expected_slug}"
+      print -r -- "      ${C_DIM}Expected:${C_RESET} ${expected_slug}"
     fi
     print -r -- ""
     REPLY=""
@@ -7421,7 +8010,7 @@ cmd_ls() {
     local wt_entry="$1" idx="$2"
     # _display_worktree normalises the "(detached)" sentinel itself; head is
     # resolved there when needed, so we pass an empty head.
-    _display_worktree "$idx" "${wt_entry%%|*}" "${wt_entry##*|}" "" "$repo"
+    _display_worktree "$idx" "${wt_entry%%$'\0'*}" "${wt_entry#*$'\0'}" "" "$repo"
   }
 
   local -a _ls_rows=()
@@ -7451,9 +8040,11 @@ cmd_ls() {
 #   $5 - inactive days threshold
 _display_status_row() {
   local p="$1" b="$2" repo="$3" stale_threshold="$4" inactive_days="$5"
+  local base; base="$(worktree_base_for "$p")"
 
   local sha st state_icon state_color changes counts ahead behind
   local age age_days merged_icon sync_display is_stale is_inactive
+  local status_unknown=false
 
   state_icon="●"
   state_color="$C_GREEN"
@@ -7476,7 +8067,11 @@ _display_status_row() {
   else
     # Fallback to direct git calls
     sha="$(git -C "$p" rev-parse --short HEAD 2>/dev/null)" || sha="?"
-    st="$(git -C "$p" status --porcelain 2>/dev/null)" || st=""
+    if ! st="$(git_status_bounded "$p" --porcelain 2>/dev/null)" && [[ -e "$p/.git" ]]; then
+      status_unknown=true
+      state_icon="?"
+      state_color="$C_YELLOW"
+    fi
 
     if [[ -n "$st" ]]; then
       changes="$(count_lines "$st")"
@@ -7504,7 +8099,8 @@ _display_status_row() {
   # measure it), not behind the upstream shown in the sync column — a pushed
   # branch is usually level with its upstream however far behind base it is.
   # Never feed the unknown sentinel ("?") into arithmetic.
-  local base_behind; base_behind="$(get_commits_behind "$p" "$DEFAULT_BASE")"
+  local base_behind; base_behind="$(get_commits_behind "$p" "$base")"
+  [[ "$base_behind" == "$GROVE_UNKNOWN" ]] && is_stale=null
   if [[ "$base_behind" != "$GROVE_UNKNOWN" ]] && (( base_behind > stale_threshold )); then
     is_stale=true
     sync_display="${C_RED}↑$ahead ↓$behind${C_RESET}"
@@ -7521,12 +8117,13 @@ _display_status_row() {
 
   # Check if merged (cache result for reuse in JSON output)
   local merged=false merged_rc=0
-  is_branch_merged "$p" "$DEFAULT_BASE" || merged_rc=$?
+  is_branch_merged "$p" "$base" || merged_rc=$?
   if (( merged_rc == 0 )); then
     merged=true
     merged_icon="${C_DIM}✓${C_RESET}"
   elif (( merged_rc == 2 )); then
-    # Unknown (base ref unresolved): JSON stays boolean false, text shows "?".
+    # A failed comparison stays unknown in JSON as well as in text.
+    merged=null
     merged_icon="${C_DIM}?${C_RESET}"
   else
     merged_icon="${C_DIM}-${C_RESET}"
@@ -7545,6 +8142,7 @@ _display_status_row() {
   if [[ "$JSON_OUTPUT" == true ]]; then
     local dirty=false
     (( ${changes:-0} > 0 )) && dirty=true
+    [[ "$status_unknown" == true ]] && dirty=true
     # Map the unknown sentinel ("?") to JSON null; a bare ? is invalid JSON.
     local ahead_json="$ahead" behind_json="$behind"
     [[ "$ahead_json" == "$GROVE_UNKNOWN" ]] && ahead_json="null"
@@ -7612,8 +8210,8 @@ cmd_status() {
 
   local wt_entry
   for wt_entry in "${status_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
     _display_status_row "$wt_path" "$branch" "$repo" "$stale_threshold" "$inactive_days"
     [[ -n "$REPLY" ]] && json_items+=("$REPLY")
     [[ -n "$REPLY2" ]] && mismatches+=("$REPLY2")
@@ -7636,7 +8234,7 @@ cmd_status() {
       local expected_slug="${rest#*|}"
       print -r -- "  ${C_YELLOW}$dir${C_RESET}"
       print -r -- "    ${C_DIM}Current branch:${C_RESET}  ${C_MAGENTA}$actual_branch${C_RESET}"
-      print -r -- "    ${C_DIM}Expected dir:${C_RESET}    ${repo}--${expected_slug}"
+      print -r -- "    ${C_DIM}Expected dir:${C_RESET}    ${expected_slug}"
       print -r -- "    ${C_DIM}Fix:${C_RESET} Checkout correct branch or recreate worktree"
     done
   fi
@@ -7661,16 +8259,13 @@ cmd_repos() {
   fi
 
   # Declare loop variables outside loops to avoid zsh re-declaration output
-  local git_dir wt_list wt_count _je_repo
+  local wt_list wt_count _je_repo
 
   if [[ "$JSON_OUTPUT" == true ]]; then
     local json_items=()
     while IFS= read -r repo; do
-      git_dir="$(git_dir_for "$repo")"
-      wt_list="$(git --git-dir="$git_dir" worktree list 2>/dev/null)"
+      wt_list="$(list_worktree_branches "$repo")"
       wt_count="$(count_lines "$wt_list")"
-      wt_count=$((wt_count - 1))  # Subtract bare repo entry
-      (( wt_count < 0 )) && wt_count=0
       json_escape "$repo"; _je_repo="$REPLY"
       json_items+=("{\"name\": \"$_je_repo\", \"worktrees\": $wt_count}")
     done <<< "$repos"
@@ -7680,11 +8275,8 @@ cmd_repos() {
     print -r -- "${C_BOLD}Repositories in ${C_CYAN}$HERD_ROOT${C_RESET}"
     print -r -- ""
     while IFS= read -r repo; do
-      git_dir="$(git_dir_for "$repo")"
-      wt_list="$(git --git-dir="$git_dir" worktree list 2>/dev/null)"
+      wt_list="$(list_worktree_branches "$repo")"
       wt_count="$(count_lines "$wt_list")"
-      wt_count=$((wt_count - 1))  # Subtract bare repo entry
-      (( wt_count < 0 )) && wt_count=0
       print -r -- "  ${C_GREEN}$repo${C_RESET} ${C_DIM}($wt_count worktrees)${C_RESET}"
     done <<< "$repos"
     print -r -- ""
@@ -7731,8 +8323,8 @@ cmd_branches() {
 
   local current_path="" current_branch="" wt_entry
   for wt_entry in "${br_worktrees[@]}"; do
-    current_path="${wt_entry%%|*}"
-    current_branch="${wt_entry##*|}"
+    current_path="${wt_entry%%$'\0'*}"
+    current_branch="${wt_entry#*$'\0'}"
     # Detached worktrees claim no branch — skip the "(detached)" sentinel so it
     # never shadows a real branch in the listing below.
     [[ "$current_branch" == "$GROVE_DETACHED_BRANCH" ]] && continue
@@ -7746,7 +8338,11 @@ cmd_branches() {
   local branches=()
 
   # Build associative array for local branches (for O(1) lookup when processing remotes)
-  typeset -A local_branches_map
+  typeset -A local_branches_map upstream_gone existing_refs
+  local ref upstream
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] && existing_refs[$ref]=1
+  done < <(git --git-dir="$git_dir" for-each-ref --format='%(refname)' refs/heads refs/remotes)
 
   # Declare loop variables outside loops to avoid zsh re-declaration output
   local has_worktree wt_path_for_branch sha last_commit ref_line branch
@@ -7767,6 +8363,12 @@ cmd_branches() {
     sha=""
     last_commit=""
 
+    upstream="${ref_line##*$'\t'}"
+    ref_line="${ref_line%$'\t'*}"
+    if [[ -n "$upstream" && -z "${existing_refs[$upstream]:-}" ]]; then
+      upstream_gone[$branch]=true
+    fi
+
     # Record this as a local branch for later lookup
     local_branches_map[$branch]=1
 
@@ -7780,8 +8382,8 @@ cmd_branches() {
     last_commit="${ref_line##*$'\t'}"
     [[ "$last_commit" =~ ^[0-9]+$ ]] || last_commit=""
 
-    branches+=("local|$branch|$has_worktree|$wt_path_for_branch|$sha|$last_commit")
-  done < <(git --git-dir="$git_dir" for-each-ref --format="$ref_format" refs/heads 2>/dev/null)
+    branches+=("local"$'\0'"$branch"$'\0'"$has_worktree"$'\0'"$wt_path_for_branch"$'\0'"$sha"$'\0'"$last_commit")
+  done < <(git --git-dir="$git_dir" for-each-ref --format="${ref_format}%09%(upstream)" refs/heads 2>/dev/null)
 
   # Remote branches (that don't have local tracking)
   while IFS= read -r ref_line; do
@@ -7810,7 +8412,7 @@ cmd_branches() {
     last_commit="${ref_line##*$'\t'}"
     [[ "$last_commit" =~ ^[0-9]+$ ]] || last_commit=""
 
-    branches+=("remote|$branch|$has_worktree|$wt_path_for_branch|$sha|$last_commit")
+    branches+=("remote"$'\0'"$branch"$'\0'"$has_worktree"$'\0'"$wt_path_for_branch"$'\0'"$sha"$'\0'"$last_commit")
   done < <(git --git-dir="$git_dir" for-each-ref --format="$ref_format" refs/remotes/origin 2>/dev/null)
 
   # JSON output
@@ -7823,16 +8425,16 @@ cmd_branches() {
     # Declare loop variables outside to avoid zsh re-declaration output
     local first=true type rest name has_wt wt_path _je_name _je_wt _je_sha
     for entry in "${branches[@]}"; do
-      type="${entry%%|*}"
-      rest="${entry#*|}"
-      name="${rest%%|*}"
-      rest="${rest#*|}"
-      has_wt="${rest%%|*}"
-      rest="${rest#*|}"
-      wt_path="${rest%%|*}"
-      rest="${rest#*|}"
-      sha="${rest%%|*}"
-      last_commit="${rest#*|}"
+      type="${entry%%$'\0'*}"
+      rest="${entry#*$'\0'}"
+      name="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      has_wt="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      wt_path="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      sha="${rest%%$'\0'*}"
+      last_commit="${rest#*$'\0'}"
 
       [[ "$first" == true ]] || json+=", "
       json_escape "$name"; _je_name="$REPLY"
@@ -7840,6 +8442,7 @@ cmd_branches() {
       json+="\"name\": \"$_je_name\", "
       json+="\"type\": \"$type\", "
       json+="\"has_worktree\": $has_wt, "
+      json+="\"upstream_gone\": ${upstream_gone[$name]:-false}, "
       if [[ "$has_wt" == true ]]; then
         json_escape "$wt_path"; _je_wt="$REPLY"
         json+="\"worktree_path\": \"$_je_wt\", "
@@ -7866,15 +8469,15 @@ cmd_branches() {
   print -r -- "  ${C_DIM}$(printf '%.0s─' {1..70})${C_RESET}"
 
   for entry in "${branches[@]}"; do
-    local type="${entry%%|*}"
-    local rest="${entry#*|}"
-    local name="${rest%%|*}"
-    rest="${rest#*|}"
-    local has_wt="${rest%%|*}"
-    rest="${rest#*|}"
-    local wt_path="${rest%%|*}"
-    rest="${rest#*|}"
-    local sha="${rest%%|*}"
+    local type="${entry%%$'\0'*}"
+    local rest="${entry#*$'\0'}"
+    local name="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local has_wt="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local wt_path="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local sha="${rest%%$'\0'*}"
 
     local name_display="${name:0:38}"
     local type_display="$type"
@@ -7946,8 +8549,8 @@ cmd_report() {
   local status_st status_count status_icon ahead behind upstream last_commit wt_entry
 
   for wt_entry in "${report_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
 
     total=$((total + 1))
 
@@ -8037,13 +8640,14 @@ cmd_report() {
 #   e.g. "B|82|behind:12,changes:3"
 calculate_health_score() {
   local wt_path="$1"
-  local score=100
+  local base; base="$(worktree_base_for "$wt_path")"
+  local score=100 known=true
   local issues=()
 
   # Check commits behind the base (max -30 points). "?" (base unresolved)
   # scores nothing rather than reaching arithmetic.
-  local behind; behind="$(get_commits_behind "$wt_path" "$DEFAULT_BASE")"
-  [[ "$behind" =~ ^[0-9]+$ ]] || behind=0
+  local behind; behind="$(get_commits_behind "$wt_path" "$base")"
+  if [[ ! "$behind" =~ ^[0-9]+$ ]]; then known=false; issues+=(behind-unknown); behind=0; fi
   if (( behind > 50 )); then
     score=$((score - 30))
     issues+=("behind:$behind")
@@ -8062,7 +8666,7 @@ calculate_health_score() {
     changes="$REPLY"
     get_cached_status "$wt_path" untracked >/dev/null; untracked="$REPLY"
   else
-    st="$(git -C "$wt_path" status --porcelain 2>/dev/null)" || st=""
+    st="$(git_status_bounded "$wt_path" --porcelain 2>/dev/null)" || { st=""; known=false; issues+=(status-unknown); }
     if [[ -n "$st" ]]; then
       changes="$(count_lines "$st")"
       untracked="$(count_matching "$st" '\?\?*')"
@@ -8097,12 +8701,13 @@ calculate_health_score() {
   # Check merge status (max -10 points). Return 2 means the base ref does not
   # resolve, so merge status is unknown: flag it without the unmerged penalty.
   local merged_rc=0
-  is_branch_merged "$wt_path" "$DEFAULT_BASE" || merged_rc=$?
+  is_branch_merged "$wt_path" "$base" || merged_rc=$?
   if (( merged_rc == 1 )); then
     score=$((score - 10))
     issues+=("unmerged")
   elif (( merged_rc == 2 )); then
     issues+=("merge-unknown")
+    known=false
   fi
 
   # Check untracked files (max -5 points)
@@ -8118,6 +8723,7 @@ calculate_health_score() {
   # Calculate grade
   score_to_grade "$score"
   local grade="$REPLY"
+  if [[ "$known" != true ]]; then grade="?"; score=0; fi
 
   print -r -- "$grade|$score|${(j:,:)issues}"
 }
@@ -8192,8 +8798,8 @@ cmd_health() {
   collect_worktree_statuses "$git_dir"
 
   local wt_path="" branch=""
-  local total_score=0 wt_count=0
-  local healthy_count=0 warning_count=0 critical_count=0
+  local total_score=0 wt_count=0 scored_count=0
+  local healthy_count=0 warning_count=0 critical_count=0 unknown_count=0
 
   # Collect worktree health data
   local worktree_health=()
@@ -8202,8 +8808,8 @@ cmd_health() {
   local result grade rest score issues severity issue wt_entry
 
   for wt_entry in "${health_worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    branch="${wt_entry#*$'\0'}"
     [[ -d "$wt_path" ]] || continue
 
     result="$(calculate_health_score "$wt_path")"
@@ -8212,11 +8818,18 @@ cmd_health() {
     score="${rest%%|*}"
     issues="${rest#*|}"
 
-    total_score=$((total_score + score))
     wt_count=$((wt_count + 1))
+    # An unknown comparison has no real score to average.
+    if [[ "$grade" != "?" ]]; then
+      total_score=$((total_score + score))
+      scored_count=$((scored_count + 1))
+    fi
 
     # Categorise health
-    if (( score >= 80 )); then
+    if [[ "$grade" == "?" ]]; then
+      unknown_count=$((unknown_count + 1))
+      warning_count=$((warning_count + 1))
+    elif (( score >= 80 )); then
       healthy_count=$((healthy_count + 1))
     elif (( score >= 60 )); then
       warning_count=$((warning_count + 1))
@@ -8224,25 +8837,26 @@ cmd_health() {
       critical_count=$((critical_count + 1))
     fi
 
-    worktree_health+=("$branch|$grade|$score|$issues")
+    worktree_health+=("$wt_path"$'\0'"$branch"$'\0'"$grade"$'\0'"$score"$'\0'"$issues")
 
     # Collect issues for JSON output
     if [[ -n "$issues" && "$issues" != "" ]]; then
       severity="warning"
-      (( score < 60 )) && severity="critical"
+      [[ "$grade" != "?" ]] && (( score < 60 )) && severity="critical"
       # zsh does not word-split unquoted parameters; split explicitly on commas
       for issue in ${(s:,:)issues}; do
-        all_issues+=("$severity|$branch|$issue")
+        all_issues+=("$wt_path"$'\0'"$severity"$'\0'"$branch"$'\0'"$issue")
       done
     fi
   done
 
   # Calculate overall grade
   local avg_score=0 avg_grade="?"
-  if (( wt_count > 0 )); then
-    avg_score=$((total_score / wt_count))
+  if (( scored_count > 0 )); then
+    avg_score=$((total_score / scored_count))
     score_to_grade "$avg_score"
     avg_grade="$REPLY"
+    (( unknown_count == 0 )) || avg_grade="?"
   fi
 
   # JSON output
@@ -8252,6 +8866,9 @@ cmd_health() {
     json+="\"repo\": \"$_je_repo\", "
     json+="\"overall_grade\": \"$avg_grade\", "
     json+="\"overall_score\": $avg_score, "
+    local score_json="$avg_score"
+    [[ "$avg_grade" == "?" ]] && score_json=null
+    json+="\"score\": $score_json, "
     json+="\"worktree_count\": $wt_count, "
 
     # Summary counts
@@ -8265,15 +8882,18 @@ cmd_health() {
     json+="\"issues\": ["
     local first_issue=true
     for issue_entry in "${all_issues[@]}"; do
-      local severity="${issue_entry%%|*}"
-      local rest="${issue_entry#*|}"
-      local wt_branch="${rest%%|*}"
-      local message="${rest#*|}"
+      local issue_path="${issue_entry%%$'\0'*}"
+      issue_entry="${issue_entry#*$'\0'}"
+      local severity="${issue_entry%%$'\0'*}"
+      local rest="${issue_entry#*$'\0'}"
+      local wt_branch="${rest%%$'\0'*}"
+      local message="${rest#*$'\0'}"
 
       [[ "$first_issue" == true ]] || json+=", "
       json_escape "$wt_branch"; local _je_wt="$REPLY"
       json_escape "$message"; local _je_msg="$REPLY"
-      json+="{\"severity\": \"$severity\", \"worktree\": \"$_je_wt\", \"message\": \"$_je_msg\"}"
+      json_escape "$issue_path"; local issue_path_json="$REPLY"
+      json+="{\"path\": \"$issue_path_json\", \"severity\": \"$severity\", \"worktree\": \"$_je_wt\", \"message\": \"$_je_msg\"}"
       first_issue=false
     done
     json+="], "
@@ -8282,16 +8902,19 @@ cmd_health() {
     json+="\"worktrees\": ["
     local first_wt=true
     for wt_entry in "${worktree_health[@]}"; do
-      local wt_branch="${wt_entry%%|*}"
-      local rest="${wt_entry#*|}"
-      local wt_grade="${rest%%|*}"
-      rest="${rest#*|}"
-      local wt_score="${rest%%|*}"
-      local wt_issues="${rest#*|}"
+      local health_path="${wt_entry%%$'\0'*}"
+      wt_entry="${wt_entry#*$'\0'}"
+      local wt_branch="${wt_entry%%$'\0'*}"
+      local rest="${wt_entry#*$'\0'}"
+      local wt_grade="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      local wt_score="${rest%%$'\0'*}"
+      local wt_issues="${rest#*$'\0'}"
 
       [[ "$first_wt" == true ]] || json+=", "
       json_escape "$wt_branch"; local _je_wt2="$REPLY"
-      json+="{\"branch\": \"$_je_wt2\", \"grade\": \"$wt_grade\", \"score\": $wt_score, \"issues\": ["
+      json_escape "$health_path"; local health_path_json="$REPLY"
+      json+="{\"path\": \"$health_path_json\", \"branch\": \"$_je_wt2\", \"grade\": \"$wt_grade\", \"score\": $wt_score, \"issues\": ["
 
       # Convert issues to array
       local first_wt_issue=true
@@ -8325,12 +8948,14 @@ cmd_health() {
   print -r -- "  ${C_DIM}$(printf '%.0s─' {1..70})${C_RESET}"
 
   for wt_entry in "${worktree_health[@]}"; do
-    local wt_branch="${wt_entry%%|*}"
-    local rest="${wt_entry#*|}"
-    local wt_grade="${rest%%|*}"
-    rest="${rest#*|}"
-    local wt_score="${rest%%|*}"
-    local wt_issues="${rest#*|}"
+    local health_path="${wt_entry%%$'\0'*}"
+    wt_entry="${wt_entry#*$'\0'}"
+    local wt_branch="${wt_entry%%$'\0'*}"
+    local rest="${wt_entry#*$'\0'}"
+    local wt_grade="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    local wt_score="${rest%%$'\0'*}"
+    local wt_issues="${rest#*$'\0'}"
 
     format_grade "$wt_grade"
     local grade_colored="$REPLY"
@@ -8344,7 +8969,11 @@ cmd_health() {
   if (( wt_count > 0 )); then
     format_grade "$avg_grade"
     print -r -- ""
-    print -r -- "  ${C_BOLD}Average:${C_RESET} $REPLY (${avg_score}/100)"
+    if [[ "$avg_grade" == "?" ]]; then
+      print -r -- "  ${C_BOLD}Average:${C_RESET} unknown"
+    else
+      print -r -- "  ${C_BOLD}Average:${C_RESET} $REPLY (${avg_score}/100)"
+    fi
   fi
   print -r -- ""
 
@@ -8398,8 +9027,8 @@ cmd_health() {
         found=false
         # Reuse already-collected worktrees instead of calling git worktree list per database
         for wt_entry in "${health_worktrees[@]}"; do
-          hw_branch="${wt_entry##*|}"
-          wt_db="$(db_name_for "$repo" "$hw_branch" "${wt_entry%%|*}")" || {
+          hw_branch="${wt_entry#*$'\0'}"
+          wt_db="$(db_name_for "$repo" "$hw_branch" "${wt_entry%%$'\0'*}")" || {
             warn "Database identity unknown for $hw_branch"
             found=true
             break
@@ -8432,7 +9061,7 @@ cmd_health() {
   print -r -- "${C_BOLD}Environment Files${C_RESET}"
   local missing_env=0
   for wt_entry in "${health_worktrees[@]}"; do
-    local env_path="${wt_entry%%|*}"
+    local env_path="${wt_entry%%$'\0'*}"
     if [[ -f "$env_path/.env.example" && ! -f "$env_path/.env" ]]; then
       [[ $missing_env -eq 0 ]] && warn "Worktrees missing .env file:"
       print -r -- "  ${C_YELLOW}!${C_RESET} ${env_path##*/}"
@@ -8507,7 +9136,7 @@ cmd_dashboard() {
 
   # Declare loop-scoped variables BEFORE the loop to avoid zsh local re-declaration bug
   local repo_name wt_path branch
-  local repo_wt_count repo_dirty repo_stale repo_grade_sum
+  local repo_wt_count repo_dirty repo_stale repo_grade_sum repo_scored
   local result grade rest score st age_days
   local avg_grade avg_score grade_colored
   local wt wt_branch wt_rest wt_grade wt_score wt_grade_colored
@@ -8529,6 +9158,7 @@ cmd_dashboard() {
     collect_worktree_statuses "$git_dir"
 
     repo_wt_count=0
+    repo_scored=0
     repo_dirty=0
     repo_stale=0
     repo_grade_sum=0
@@ -8536,8 +9166,8 @@ cmd_dashboard() {
     # Collect worktree info for this repo
     local wt_info=()
     for wt_entry in "${dash_worktrees[@]}"; do
-      wt_path="${wt_entry%%|*}"
-      branch="${wt_entry##*|}"
+      wt_path="${wt_entry%%$'\0'*}"
+      branch="${wt_entry#*$'\0'}"
       [[ -d "$wt_path" ]] || continue
 
       # Process this worktree entry
@@ -8549,13 +9179,16 @@ cmd_dashboard() {
       grade="${result%%|*}"
       rest="${result#*|}"
       score="${rest%%|*}"
-      repo_grade_sum=$((repo_grade_sum + score))
+      if [[ "$grade" != "?" ]]; then
+        repo_grade_sum=$((repo_grade_sum + score))
+        repo_scored=$((repo_scored + 1))
+      fi
 
       # Check dirty (cache first; git status only if the cache has no entry)
       if get_cached_status "$wt_path" dirty >/dev/null; then
         [[ "$REPLY" == dirty ]] && st=dirty || st=""
       else
-        st="$(git -C "$wt_path" status --porcelain 2>/dev/null)" || st=""
+        if ! st="$(git_status_bounded "$wt_path" --porcelain 2>/dev/null)" && [[ -e "$wt_path/.git" ]]; then st=unknown; fi
       fi
       if [[ -n "$st" ]]; then
         repo_dirty=$((repo_dirty + 1))
@@ -8574,8 +9207,8 @@ cmd_dashboard() {
 
     # Calculate average grade for repo
     avg_grade="?"
-    if (( repo_wt_count > 0 )); then
-      avg_score=$((repo_grade_sum / repo_wt_count))
+    if (( repo_scored > 0 && repo_scored == repo_wt_count )); then
+      avg_score=$((repo_grade_sum / repo_scored))
       score_to_grade "$avg_score"
       avg_grade="$REPLY"
     fi
@@ -8865,8 +9498,10 @@ cmd_cleanup_herd() {
     # `grove move`); only Method 2 below may judge a linked site.
     [[ -e "$sites_dir/$folder_name" || -L "$sites_dir/$folder_name" ]] && continue
 
-    # Check if the worktree directory exists
-    if [[ ! -d "$wt_path" ]]; then
+    # The worktree may live at the old flat path or under a parked
+    # <repo>-worktrees directory that Herd serves without a Sites link.
+    local parked=("$HERD_ROOT"/*-worktrees/"$folder_name"(N/))
+    if [[ ! -d "$wt_path" ]] && (( ${#parked} == 0 )); then
       orphaned+=("$site_name")
     fi
   done
@@ -9115,7 +9750,7 @@ _repair_repo() {
     print -r -- ""
   fi
 
-  local found=0 fixed=0 damaged=0 recovered=0
+  local found=0 fixed=0 damaged=0 recovered=0 prune_failed=false
 
   # 1. Clean stale index locks
   [[ "$json_mode" == true ]] || info "Checking for stale index locks..."
@@ -9160,6 +9795,8 @@ _repair_repo() {
           gitdir_content="$(cat "$wt_path/.git" 2>/dev/null)"
           if [[ "$gitdir_content" == gitdir:\ * ]]; then
             local ref_path="${gitdir_content#gitdir: }"
+            # git resolves a relative gitdir against the worktree, not our cwd.
+            [[ "$ref_path" == /* ]] || ref_path="$wt_path/$ref_path"
             if [[ ! -d "$ref_path" ]]; then
               issue="broken gitdir reference"
             fi
@@ -9182,6 +9819,10 @@ _repair_repo() {
           [[ "$json_mode" == true ]] || warn "  ${C_YELLOW}$worktree_name${C_RESET}: $issue"
           [[ -n "$branch" ]] && corrupted_worktrees+=("$wt_path|$branch|$issue")
         fi
+      else
+        found=$((found + 1))
+        damaged=$((damaged + 1))
+        [[ "$json_mode" == true ]] || warn "  Missing worktree '$wt_path'. Its registration has been kept."
       fi
       wt_path=""
       branch=""
@@ -9227,8 +9868,15 @@ _repair_repo() {
   if (( damaged > recovered )); then
     [[ "$json_mode" == true ]] || dim "  Skipped: damaged worktrees remain and pruning would discard their metadata"
   else
-    local pruned; pruned="$(git --git-dir="$git_dir" worktree prune -v 2>&1)" || true
-    if [[ -n "$pruned" && "$pruned" != *"Nothing to prune"* ]]; then
+    # prune -v reports removals on stderr, so a non-empty capture is only a fix
+    # when git also exits 0.
+    local pruned prune_status=0
+    pruned="$(git --git-dir="$git_dir" worktree prune -v 2>&1)" || prune_status=$?
+    if (( prune_status != 0 )); then
+      found=$((found + 1))
+      prune_failed=true
+      [[ "$json_mode" == true ]] || warn "  Prune failed: ${pruned:-git exited $prune_status}"
+    elif [[ -n "$pruned" && "$pruned" != *"Nothing to prune"* ]]; then
       if [[ "$json_mode" != true ]]; then
         print -r -- "$pruned" | while read -r line; do
           ok "  Pruned: $line"
@@ -9253,6 +9901,7 @@ _repair_repo() {
       success=false
       message="Found $found issue(s) in $repo, fixed $fixed - run repair with --recovery to attempt automatic recovery"
     fi
+    [[ "$prune_failed" == true ]] && message="$message (git worktree prune failed)"
     json_escape "$repo"; local _je_repo="$REPLY"
     json_escape "$message"; local _je_msg="$REPLY"
     format_json "{\"success\": $success, \"repo\": \"$_je_repo\", \"issues_found\": $found, \"issues_fixed\": $fixed, \"message\": \"$_je_msg\"}"
@@ -9453,11 +10102,14 @@ cmd_upgrade() {
     error_exit "IO_ERROR" "failed to pull updates, you may need to resolve conflicts manually" 5
   fi
 
-  # Rebuild if build.sh exists
+  # Rebuild if build.sh exists. The grove executable is generated, so a failed
+  # build leaves the updated source behind a stale binary: that is a failure.
   if [[ -x "$repo_dir/build.sh" ]]; then
     info "Rebuilding..."
-    if ! "$repo_dir/build.sh" >/dev/null 2>&1; then
-      warn "Build failed, try running ./build.sh manually"
+    local build_out
+    if ! build_out="$("$repo_dir/build.sh" 2>&1)"; then
+      [[ -n "$build_out" ]] && print -r -- "$build_out" >&2
+      error_exit "IO_ERROR" "grove source updated, but the rebuild failed so the installed grove executable is stale; run $repo_dir/build.sh manually" 5
     fi
   fi
 
@@ -9647,8 +10299,8 @@ _build_all_for_repo() {
   local operations=()
   local wt_path wt_branch
   for wt_entry in "${worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    wt_branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    wt_branch="${wt_entry#*$'\0'}"
     if [[ -f "$wt_path/package.json" ]]; then
       parallel_op "$wt_branch" "$wt_path" "npm run build"
       operations+=("$REPLY")
@@ -9672,8 +10324,10 @@ cmd_exec_all() {
     local cmd=("$@")
     (( ${#cmd[@]} > 0 )) || error_exit "INVALID_INPUT" "Usage: grove exec-all --all-repos <command...>" 2
 
-    local cmd_str="${cmd[*]}"
-    _check_dangerous_command "$cmd_str"
+    _check_dangerous_command "${cmd[*]}"
+    local cmd_str="${(j: :)${(@qq)cmd}}"
+    # Keep the documented single shell-string form; separate argv stay literal.
+    (( ${#cmd[@]} == 1 )) && cmd_str="$cmd[1]"
 
     info "Executing '$cmd_str' across all repositories..."
     print -r -- ""
@@ -9709,8 +10363,9 @@ cmd_exec_all() {
       error_exit "INVALID_INPUT" "group not found: '@$group_name' (see: grove group list)" 2
     fi
 
-    local cmd_str="${cmd[*]}"
-    _check_dangerous_command "$cmd_str"
+    _check_dangerous_command "${cmd[*]}"
+    local cmd_str="${(j: :)${(@qq)cmd}}"
+    (( ${#cmd[@]} == 1 )) && cmd_str="$cmd[1]"
 
     info "Executing '$cmd_str' across group @$group_name..."
     print -r -- ""
@@ -9738,8 +10393,9 @@ cmd_exec_all() {
 
   validate_name "$repo" "repository"
 
-  local cmd_str="${cmd[*]}"
-  _check_dangerous_command "$cmd_str"
+  _check_dangerous_command "${cmd[*]}"
+  local cmd_str="${(j: :)${(@qq)cmd}}"
+  (( ${#cmd[@]} == 1 )) && cmd_str="$cmd[1]"
 
   local git_dir; git_dir="$(git_dir_for "$repo")"
   ensure_bare_repo "$git_dir"
@@ -9764,8 +10420,8 @@ _exec_all_for_repo() {
   local operations=()
   local wt_path wt_branch
   for wt_entry in "${worktrees[@]}"; do
-    wt_path="${wt_entry%%|*}"
-    wt_branch="${wt_entry##*|}"
+    wt_path="${wt_entry%%$'\0'*}"
+    wt_branch="${wt_entry#*$'\0'}"
     parallel_op "$wt_branch" "$wt_path" "$cmd_str"
     operations+=("$REPLY")
   done
@@ -9910,7 +10566,7 @@ cmd_info() {
 
   # Timestamps
   local created_at="" accessed_at="" last_commit_at=""
-  accessed_at="$(file_mtime "$wt_path")" || accessed_at=""
+  accessed_at="$(worktree_activity_time "$wt_path")" || accessed_at=""
   last_commit_at="$(git -C "$wt_path" log -1 --format=%ct 2>/dev/null)" || last_commit_at=""
 
   # Health score
@@ -10106,16 +10762,16 @@ cmd_recent() {
     collect_worktrees "$git_dir" repo_wts
 
     for wt_entry in "${repo_wts[@]}"; do
-      wt_path="${wt_entry%%|*}"
-      wt_branch="${wt_entry##*|}"
+      wt_path="${wt_entry%%$'\0'*}"
+      wt_branch="${wt_entry#*$'\0'}"
       [[ -d "$wt_path" ]] || continue
-      atime="$(file_mtime "$wt_path" || echo 0)"
+      atime="$(worktree_activity_time "$wt_path" || echo 0)"
       # Resolve the URL HERE, while this repo's config (GROVE_URL_SUBDOMAIN) is
       # loaded — resolving it later would apply the last repo's subdomain to
       # every entry. Keep URLs outside the delimited records: APP_URL may
       # contain characters that would otherwise change their framing.
       worktree_urls[$wt_path]="$(worktree_url "$repo_name" "$wt_branch" "$wt_path")"
-      worktrees+=("$atime|$repo_name|$wt_path|$wt_branch")
+      worktrees+=("$atime"$'\0'"$repo_name"$'\0'"$wt_path"$'\0'"$wt_branch")
     done
   done
 
@@ -10128,10 +10784,8 @@ cmd_recent() {
     return 0
   fi
 
-  # Sort by access time (newest first) using Zsh
-  # We still need sort for numerical sorting, but avoid head subprocess
-  local sorted_all
-  sorted_all=("${(f)$(printf '%s\n' "${worktrees[@]}" | sort -t'|' -k1 -rn)}")
+  # Sort the in-memory records numerically, newest first.
+  local -a sorted_all=("${(On)worktrees[@]}")
   # Take first N entries using Zsh array slicing
   local sorted=("${sorted_all[@]:0:$limit}")
 
@@ -10140,13 +10794,13 @@ cmd_recent() {
     local json_items=()
 
     for entry in "${sorted[@]}"; do
-      atime="${entry%%|*}"
-      rest="${entry#*|}"
-      repo="${rest%%|*}"
-      rest="${rest#*|}"
-      wt_path="${rest%%|*}"
+      atime="${entry%%$'\0'*}"
+      rest="${entry#*$'\0'}"
+      repo="${rest%%$'\0'*}"
+      rest="${rest#*$'\0'}"
+      wt_path="${rest%%$'\0'*}"
       url="${worktree_urls[$wt_path]}"
-      branch="${rest##*|}"
+      branch="${rest##*$'\0'}"
 
       # Check dirty status
       local dirty=false
@@ -10184,12 +10838,12 @@ cmd_recent() {
   local idx=0
   for entry in "${sorted[@]}"; do
     idx=$((idx + 1))
-    atime="${entry%%|*}"
-    rest="${entry#*|}"
-    repo="${rest%%|*}"
-    rest="${rest#*|}"
-    wt_path="${rest%%|*}"
-    branch="${rest##*|}"
+    atime="${entry%%$'\0'*}"
+    rest="${entry#*$'\0'}"
+    repo="${rest%%$'\0'*}"
+    rest="${rest#*$'\0'}"
+    wt_path="${rest%%$'\0'*}"
+    branch="${rest##*$'\0'}"
 
     # Format time
     now="$(_get_now)"
@@ -10253,13 +10907,22 @@ _clean_process_repo() {
   (( ${#clean_worktrees[@]} > 0 )) || { REPLY="0|0"; return; }
 
   local wt_path="" entry=""
-  local age_days nm_size vendor_size wt_saved folder nm_human v_human du_out
+  local age_days nm_size vendor_size wt_saved folder nm_human v_human du_out changes index_path activity_time now
 
   for entry in "${clean_worktrees[@]}"; do
-    wt_path="${entry%%|*}"
+    wt_path="${entry%%$'\0'*}"
     [[ -d "$wt_path" ]] || continue
 
+    changes="$(git -C "$wt_path" status --porcelain -- . ':(exclude)node_modules' ':(exclude)vendor' 2>/dev/null)" || continue
+    [[ -z "$changes" ]] || continue
+    worktree_current_link_for "$wt_path" >/dev/null && continue
+
     age_days="$(get_commit_age_days "$wt_path")"
+    now="$(_get_now)"
+    for index_path in "$wt_path" "$(git -C "$wt_path" rev-parse --git-path index 2>/dev/null)"; do
+      activity_time="$(file_mtime "$index_path")" || { age_days=0; break; }
+      (( (now - activity_time) / 86400 < age_days )) && age_days=$(( (now - activity_time) / 86400 ))
+    done
 
     if (( age_days > inactive_days )); then
       nm_size=0
@@ -10361,6 +11024,17 @@ cmd_clean() {
 
   if [[ -n "$repo" ]]; then
     validate_name "$repo" "repository"
+    if [[ "$dry_run" != true ]]; then
+      _clean_process_repo "$repo" "$inactive_days" true
+      if (( ${REPLY##*|} == 0 )); then
+        ok "No inactive worktrees with cleanable dependencies found"
+        return 0
+      fi
+      if ! confirm "Delete node_modules/vendor for ${REPLY##*|} inactive worktree(s) in '$repo'?"; then
+        dim "  Aborted — nothing deleted"
+        return 0
+      fi
+    fi
     _clean_process_repo "$repo" "$inactive_days" "$dry_run"
     total_saved="${REPLY%%|*}"
     cleaned="${REPLY##*|}"
@@ -10422,12 +11096,40 @@ readonly GROVE_ALIASES_FILE="$HOME/.grove/aliases"
 
 # cmd_config — Show current grove configuration
 cmd_config() {
+  local repo="${1:-}" git_dir=""
+  if [[ -n "$repo" ]]; then
+    validate_name "$repo" "repository"
+    git_dir="$(git_dir_for "$repo")"
+    ensure_bare_repo "$git_dir"
+    load_repo_config "$git_dir"
+  fi
+  # Record sources separately from values: resolution remains in load_config.
+  local -A sources
+  local key config_source
+  for key in HERD_ROOT DEFAULT_BASE PROTECTED_BRANCHES GROVE_HOOKS_DIR DB_CREATE DB_HOST DB_USER GROVE_URL_SUBDOMAIN; do sources[$key]=default; done
+  _record_config_source() {
+    local entry="$1"
+    [[ -n "${sources[$entry]-}" ]] || return 0
+    [[ "$entry" == HERD_ROOT && -n "${_GROVE_ENV_HERD_ROOT:-}" ]] && return 0
+    sources[$entry]="$config_source"
+  }
+  config_source="${GROVE_CONFIG:-$HOME/.groverc}"
+  _read_config_pairs "$config_source" _record_config_source
+  config_source="$HERD_ROOT/.groveconfig"
+  _read_config_pairs "$config_source" _record_config_source
+  if [[ -n "$git_dir" ]]; then
+    _record_repo_config_source() {
+      case "$1" in DEFAULT_BASE|PROTECTED_BRANCHES|GROVE_URL_SUBDOMAIN) sources[$1]="$git_dir/.groveconfig" ;; esac
+    }
+    _read_config_pairs "$git_dir/.groveconfig" _record_repo_config_source
+  fi
+  [[ -n "${_GROVE_ENV_HERD_ROOT:-}" ]] && sources[HERD_ROOT]=environment
   # Gather configuration values from environment/defaults
   local default_base="${DEFAULT_BASE:-main}"
   local protected="${PROTECTED_BRANCHES:-staging main master}"
   local config_dir="${GROVE_CONFIG_DIR:-$HOME/.grove}"
   local hooks_dir="${GROVE_HOOKS_DIR:-$config_dir/hooks}"
-  local repos_dir="${GROVE_REPOS_DIR:-$HOME/Code}"
+  local repos_dir="$HERD_ROOT"
   local hooks_enabled="true"
   [[ -d "$hooks_dir" ]] || hooks_enabled="false"
 
@@ -10446,7 +11148,9 @@ cmd_config() {
       local -a branches=("${=protected}")  # Split on whitespace
       local json_parts=()
       for b in "${branches[@]}"; do
-        [[ -n "$b" ]] && json_parts+=("\"$b\"")
+        [[ -n "$b" ]] || continue
+        json_escape "$b"
+        json_parts+=("\"$REPLY\"")
       done
       protected_json="[${(j:,:)json_parts}]"
     fi
@@ -10462,7 +11166,13 @@ cmd_config() {
     if [[ -n "$url_sub" ]]; then
       json_escape "$url_sub"; url_sub_json="\"$REPLY\""
     fi
-    print -r -- "{\"success\": true, \"data\": {\"default_base_branch\": \"$_je_base\", \"protected_branches\": $protected_json, \"config_dir\": \"$_je_cdir\", \"hooks_dir\": \"$_je_hdir\", \"repos_dir\": \"$_je_rdir\", \"hooks_enabled\": $hooks_enabled, \"database\": {\"enabled\": $db_enabled, \"host\": \"$_je_dbh\", \"user\": \"$_je_dbu\"}, \"herd_enabled\": $herd_enabled, \"url_subdomain\": $url_sub_json}}"
+    local -a source_parts=()
+    for key in ${(ok)sources}; do
+      json_escape "${sources[$key]}"
+      source_parts+=("\"$key\":\"$REPLY\"")
+    done
+    local sources_json="{${(j:,:)source_parts}}"
+    print -r -- "{\"success\": true, \"data\": {\"default_base_branch\": \"$_je_base\", \"protected_branches\": $protected_json, \"config_dir\": \"$_je_cdir\", \"hooks_dir\": \"$_je_hdir\", \"repos_dir\": \"$_je_rdir\", \"herd_root\": \"$_je_rdir\", \"config_sources\": $sources_json, \"hooks_enabled\": $hooks_enabled, \"database\": {\"enabled\": $db_enabled, \"host\": \"$_je_dbh\", \"user\": \"$_je_dbu\"}, \"herd_enabled\": $herd_enabled, \"url_subdomain\": $url_sub_json}}"
   else
     print -r -- "grove Configuration"
     print -r -- "================"
@@ -10633,7 +11343,7 @@ cmd_alias() {
         # grep returns 1 when no lines match (file now empty) — that is fine.
         # Only overwrite the original when grep did not hit a real error (rc>=2).
         rewrite_status=0
-        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_ALIASES_FILE"
         else
@@ -10658,7 +11368,7 @@ cmd_alias() {
       if grep -q "^${alias_name}=" "$GROVE_ALIASES_FILE" 2>/dev/null; then
         local temp_file; temp_file="$(mktemp)"
         rewrite_status=0
-        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_ALIASES_FILE"
           ok "Alias removed: ${C_YELLOW}$alias_name${C_RESET}"
@@ -10922,17 +11632,11 @@ DB_HOST="$db_host"
 DB_USER="$db_user"
 EOF
 
-    # Only write password if provided. The config parser ends a quoted value
-    # at its first matching quote, so pick the quote the password lacks.
     if [[ -n "$db_password" ]]; then
       warn "   Database password will be stored in plain text"
-      if [[ "$db_password" != *'"'* ]]; then
-        print -r -- "DB_PASSWORD=\"$db_password\"" >> "$config_file"
-      elif [[ "$db_password" != *"'"* ]]; then
-        print -r -- "DB_PASSWORD='$db_password'" >> "$config_file"
-      else
-        warn "   The password contains both ' and \" and cannot be stored; set DB_PASSWORD in the environment instead"
-      fi
+      db_password="${db_password//\\/\\\\}"
+      db_password="${db_password//\"/\\\"}"
+      print -r -- "DB_PASSWORD=\"$db_password\"" >> "$config_file"
     fi
 
     cat >> "$config_file" << EOF
@@ -11052,7 +11756,7 @@ cmd_group() {
         local temp_file="$(mktemp)"
         # grep rc 1 means no remaining lines (fine); only rc>=2 is a real error.
         rewrite_status=0
-        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_GROUPS_FILE"
         else
@@ -11077,7 +11781,7 @@ cmd_group() {
       if grep -q "^${group_name}=" "$GROVE_GROUPS_FILE" 2>/dev/null; then
         local temp_file; temp_file="$(mktemp)"
         rewrite_status=0
-        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_GROUPS_FILE"
           ok "Group removed: ${C_YELLOW}@$group_name${C_RESET}"
@@ -11615,6 +12319,7 @@ cmd_services_status() {
 
 svc_start_app() {
   local app="$1"
+  local result=0
   local process
   process="$(svc_get_supervisor_process "$app")"
 
@@ -11626,6 +12331,7 @@ svc_start_app() {
     if sup_out="$(supervisorctl start "$process" 2>&1)"; then
       ok "Started supervisor process"
     else
+      result=1
       warn "Could not start supervisor process '$process': ${sup_out:-unknown error}"
     fi
   fi
@@ -11633,15 +12339,21 @@ svc_start_app() {
   # Load scheduler LaunchAgent
   local plist="$GROVE_LAUNCH_AGENTS/com.${app}.scheduler.plist"
   if [[ -f "$plist" ]]; then
-    launchctl load "$plist" 2>/dev/null || true
-    ok "Loaded scheduler"
+    if launchctl load "$plist" 2>/dev/null; then
+      ok "Loaded scheduler"
+    else
+      warn "Could not load scheduler"
+      result=1
+    fi
   fi
 
   print -r -- ""
+  return "$result"
 }
 
 cmd_services_start() {
   local app="${1:-}"
+  local result=0
 
   if [[ -z "$app" ]]; then
     die "Usage: grove services start <app|all>"
@@ -11650,15 +12362,16 @@ cmd_services_start() {
   # Ensure supervisor is running
   if ! brew services list 2>/dev/null | grep -q "supervisor.*started"; then
     info "Starting supervisor daemon..."
-    brew services start supervisor
+    brew services start supervisor || return 1
     sleep 2
   fi
 
   if [[ "$app" == "all" ]]; then
     local app_name
     for app_name in $(svc_get_app_list); do
-      svc_start_app "$app_name"
+      svc_start_app "$app_name" || result=1
     done
+    return "$result"
   else
     svc_validate_app "$app"
     svc_start_app "$app"
@@ -11667,6 +12380,7 @@ cmd_services_start() {
 
 svc_stop_app() {
   local app="$1"
+  local result=0
   local process
   process="$(svc_get_supervisor_process "$app")"
 
@@ -11678,6 +12392,7 @@ svc_stop_app() {
     if sup_out="$(supervisorctl stop "$process" 2>&1)"; then
       ok "Stopped supervisor process"
     else
+      result=1
       warn "Could not stop supervisor process '$process': ${sup_out:-unknown error}"
     fi
   fi
@@ -11685,15 +12400,21 @@ svc_stop_app() {
   # Unload scheduler LaunchAgent
   local plist="$GROVE_LAUNCH_AGENTS/com.${app}.scheduler.plist"
   if [[ -f "$plist" ]]; then
-    launchctl unload "$plist" 2>/dev/null || true
-    ok "Unloaded scheduler"
+    if launchctl unload "$plist" 2>/dev/null; then
+      ok "Unloaded scheduler"
+    else
+      warn "Could not unload scheduler"
+      result=1
+    fi
   fi
 
   print -r -- ""
+  return "$result"
 }
 
 cmd_services_stop() {
   local app="${1:-}"
+  local result=0
 
   if [[ -z "$app" ]]; then
     die "Usage: grove services stop <app|all>"
@@ -11702,8 +12423,9 @@ cmd_services_stop() {
   if [[ "$app" == "all" ]]; then
     local app_name
     for app_name in $(svc_get_app_list); do
-      svc_stop_app "$app_name"
+      svc_stop_app "$app_name" || result=1
     done
+    return "$result"
   else
     svc_validate_app "$app"
     svc_stop_app "$app"
@@ -11712,6 +12434,7 @@ cmd_services_stop() {
 
 svc_restart_app() {
   local app="$1"
+  local result=0
   local process
   process="$(svc_get_supervisor_process "$app")"
 
@@ -11722,15 +12445,18 @@ svc_restart_app() {
     if sup_out="$(supervisorctl restart "$process" 2>&1)"; then
       ok "Restarted supervisor process"
     else
+      result=1
       warn "Could not restart supervisor process '$process': ${sup_out:-unknown error}"
     fi
   fi
 
   print -r -- ""
+  return "$result"
 }
 
 cmd_services_restart() {
   local app="${1:-}"
+  local result=0
 
   if [[ -z "$app" ]]; then
     # When called with no args (e.g. from hook with repo name that isn't registered),
@@ -11742,9 +12468,9 @@ cmd_services_restart() {
   if [[ "$app" == "all" ]]; then
     local app_name
     for app_name in $(svc_get_app_list); do
-      svc_restart_app "$app_name"
+      svc_restart_app "$app_name" || result=1
     done
-    return 0
+    return "$result"
   fi
 
   # If a specific app isn't registered, exit silently (idempotent for hooks)
@@ -11916,9 +12642,14 @@ cmd_services_remove() {
   # Remove the line from config (match on app name at start of line). Use awk with
   # a literal prefix comparison rather than grep — a regex would let a name like
   # 'my.app' also match 'myXapp', removing the wrong entry.
-  local tmp="${GROVE_SERVICES_CONF}.tmp"
-  awk -v prefix="${name}|" 'substr($0, 1, length(prefix)) != prefix' "$GROVE_SERVICES_CONF" > "$tmp"
-  mv "$tmp" "$GROVE_SERVICES_CONF"
+  local tmp
+  tmp="$(mktemp "${GROVE_SERVICES_CONF}.tmp.XXXXXX")" || return 1
+  if ! awk -v prefix="${name}|" 'substr($0, 1, length(prefix)) != prefix' "$GROVE_SERVICES_CONF" >| "$tmp" ||
+     ! mv "$tmp" "$GROVE_SERVICES_CONF"; then
+    rm -f "$tmp"
+    warn "Could not update service registry"
+    return 1
+  fi
 
   ok "Removed app: $name"
   dim "Note: This only removes from registry. Worktrees and configs are not deleted."
@@ -11958,21 +12689,51 @@ cmd_services_switch() {
 
   info "Switching ${(C)app} to $worktree..."
 
-  svc_stop_app "$app"
+  # A partial stop may have taken down one service; bring back what it can.
+  svc_stop_app "$app" || { warn "Could not stop ${(C)app}; restarting its services"; svc_start_app "$app" || true; return 1; }
 
-  ln -sfn "$worktree_path" "$symlink"
-  ok "Updated ${system_name}-current -> $worktree"
+  # Remember the selection so a failed switch can put it back. Read after the
+  # stop, as late as possible, so a switch that finished meanwhile is not undone.
+  local previous=""
+  [[ -L "$symlink" ]] && previous="$(readlink "$symlink")"
+
+  local failed=false
+  if ln -sfn "$worktree_path" "$symlink"; then
+    ok "Updated ${system_name}-current -> $worktree"
+  else
+    failed=true
+  fi
 
   # Clear the config cache so the app doesn't serve paths cached from the
   # previous worktree (Laravel apps only; skip silently otherwise).
-  if [[ -f "$worktree_path/artisan" ]] && command -v php &> /dev/null; then
-    (cd "$worktree_path" && php artisan config:clear) > /dev/null 2>&1 || true
-    ok "Config cache cleared"
+  if [[ "$failed" == false && -f "$worktree_path/artisan" ]] && command -v php &> /dev/null; then
+    if (cd "$worktree_path" && php artisan config:clear) > /dev/null 2>&1; then
+      ok "Config cache cleared"
+    else
+      warn "Could not clear config cache"
+      failed=true
+    fi
   fi
 
-  svc_start_app "$app"
+  if [[ "$failed" == false ]] && svc_start_app "$app"; then
+    ok "Switched ${(C)app} to $worktree"
+    return 0
+  fi
 
-  ok "Switched ${(C)app} to $worktree"
+  # Never leave the app half-switched with its services down.
+  warn "Switch failed; restoring the previous selection"
+  if [[ -n "$previous" ]]; then
+    ln -sfn "$previous" "$symlink" || warn "Could not restore ${system_name}-current -> $previous"
+  else
+    rm -f "$symlink"
+  fi
+  svc_stop_app "$app" > /dev/null 2>&1 || true   # undo a partial start
+  if [[ -n "$previous" ]]; then
+    svc_start_app "$app" || true
+  else
+    warn "No previous selection to return to; ${(C)app} services left stopped"
+  fi
+  return 1
 }
 
 cmd_services_horizon() {
@@ -12126,9 +12887,11 @@ cmd_services_doctor() {
           ok "$app: RUNNING"
         else
           warn "$app: $REPLY"
+          issues=$((issues + 1))
         fi
       else
         warn "$app: Not configured"
+          issues=$((issues + 1))
       fi
     done
 
@@ -12142,6 +12905,7 @@ cmd_services_doctor() {
           ok "$app: Loaded"
         else
           warn "$app: Not loaded"
+          issues=$((issues + 1))
         fi
       else
         dim "$app: No plist (no scheduler configured)"
@@ -12157,6 +12921,7 @@ cmd_services_doctor() {
     ok "All checks passed!"
   else
     warn "Found $issues issue(s). Run suggested fixes above."
+    return 1
   fi
 }
 
@@ -12226,6 +12991,582 @@ cmd_services() {
   esac
 }
 
+# Read-only previews share the removal authority used immediately before rm.
+cmd_prune_plan() {
+  local repo="$1" git_dir
+  validate_name "$repo" repository
+  git_dir="$(git_dir_for "$repo")"
+  ensure_bare_repo "$git_dir"
+  load_repo_config "$git_dir"
+  bundled_prune_plan plan "$repo" "$git_dir" "$DEFAULT_BASE" "$PROTECTED_BRANCHES"
+}
+
+cmd_prune_execute() {
+  local repo="$1" plan_file="$2" git_dir
+  validate_name "$repo" repository
+  [[ -f "$plan_file" ]] || error_exit INVALID_INPUT 'Confirmed plan is missing' 2
+  git_dir="$(git_dir_for "$repo")"
+  ensure_bare_repo "$git_dir"
+  load_repo_config "$git_dir"
+  bundled_prune_plan execute "$repo" "$git_dir" "$DEFAULT_BASE" "$PROTECTED_BRANCHES" "$plan_file"
+}
+
+cmd_removal_check() {
+  local repo="${1:-}" branch="${2:-}" wt_path git_dir verdict=clear message='' current_link db_name=''
+  validate_name "$repo" repository
+  [[ -n "${RM_PATH:-}" ]] || validate_name "$branch" branch
+  git_dir="$(git_dir_for "$repo")"
+  ensure_bare_repo "$git_dir"
+  load_repo_config "$git_dir"
+  if [[ -n "${RM_PATH:-}" ]]; then
+    wt_path="$(resolve_detached_worktree_path "$repo" "$RM_PATH")" || error_exit WORKTREE_NOT_FOUND "No detached worktree registered at '$RM_PATH'" 3
+  else
+    wt_path="$(resolve_worktree_path "$repo" "$branch")" || error_exit WORKTREE_NOT_FOUND "no matching worktree registered for '$repo' branch '$branch'" 3
+  fi
+  local -a check_rows=()
+  local selected_gate helper_json detail_rows gate_status=0
+  selected_gate="$(removal_check_binary)" || selected_gate=''
+  if [[ "$selected_gate" == bundled_removal_check ]]; then
+    # The bundled helper's exit code and JSON describe the same observation.
+    local -a flags=()
+    [[ "${KEEP_IGNORED:-false}" == true ]] && flags+=(--keep-ignored)
+    helper_json="$(bundled_removal_check "$wt_path" --json "${flags[@]}")" || gate_status=$?
+    case "$gate_status" in
+      0) verdict=clear ;;
+      1) verdict=blocked ;;
+      *) verdict=unknown ;;
+    esac
+    if detail_rows="$(print -r -- "$helper_json" | python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+checks = data["checks"]
+if data["verdict"] != sys.argv[1] or not checks:
+    sys.exit(1)
+print(",".join(json.dumps(c) for c in checks))
+' "$verdict")"; then
+      check_rows+=("$detail_rows")
+    else
+      verdict=unknown
+      check_rows+=('{"id":"removal_gate","label":"Removal check","state":"unknown","message":"The removal checker returned an incomplete result"}')
+    fi
+  else
+    if ! removal_gate "$wt_path"; then
+      verdict=blocked; message="$REPLY"
+      [[ "$message" == *Unknown* || "$message" == *'cannot be ruled out'* ]] && verdict=unknown
+    fi
+    json_escape "$message"
+    check_rows+=("{\"id\":\"removal_gate\",\"label\":\"Removal gate\",\"state\":\"$verdict\",\"message\":\"$REPLY\"}")
+  fi
+  local site_state=clear protection_state=clear database_state=clear
+  local site_message="No current-site link selects this worktree"
+  local protection_message="Branch protection permits this request"
+  local database_message="Database will be kept"
+  if current_link="$(worktree_current_link_for "$wt_path")" && [[ "${FORCE:-false}" == true ]]; then site_message="Current site selects this worktree; forced removal will break the link '$current_link'"
+  elif [[ -n "$current_link" ]]; then verdict=blocked; site_state=blocked; site_message="Current site selects this worktree; switch it first"; message+=$'\n'"Worktree is selected by '$current_link'; switch the live site first"; fi
+  if is_protected_branch "$branch" && [[ "${FORCE:-false}" != true && "${ALLOW_PROTECTED:-false}" != true ]]; then verdict=blocked; protection_state=blocked; protection_message="Protected branch requires typed confirmation"; message+=$'\n'"Protected branch requires individual typed confirmation"; fi
+  # An unidentified database only matters when a drop is asked for: otherwise rm never touches it.
+  if ! db_name="$(db_name_for "$repo" "$branch" "$wt_path")"; then
+    if [[ "${DROP_DB:-false}" == true ]]; then [[ "$verdict" == blocked ]] || verdict=unknown; database_state=unknown; database_message="Database identity is unknown"; message+=$'\n'"Database identity is unknown; removal cannot be approved"
+    else database_message="Database could not be identified; none will be backed up or dropped"; fi
+  fi
+  if [[ "${DROP_DB:-false}" == true && "$database_state" == clear ]] && ! worktree_database_is_private "$repo" "$wt_path" "$db_name"; then verdict=blocked; database_state=blocked; database_message="$REPLY"; message+=$'\n'"$REPLY"; fi
+  [[ -n "$message" ]] || message='Removal gate completed; local remote-tracking refs were checked, no live fetch was performed. Execution rechecks before removal.'
+  json_escape "$repo"; local jr="$REPLY"
+  json_escape "$branch"; local jb="$REPLY"
+  json_escape "$wt_path"; local jp="$REPLY"
+  json_escape "$message"; local jm="$REPLY"
+  json_escape "$db_name"; local jd="$REPLY"
+  local will_drop=false
+  if [[ "$database_state" == clear && -n "$db_name" ]]; then
+    if [[ "$DB_CREATE" != true ]]; then
+      database_message="Database management is disabled. Grove's database hooks skip backup and deletion."
+    elif [[ "${DROP_DB:-false}" == true ]]; then
+      will_drop=true
+      database_message="Post-removal hooks will be asked to drop '$db_name'"
+      if [[ "${NO_BACKUP:-false}" == true || "$DB_BACKUP" != true ]]; then
+        database_message+=" without a backup"
+      else
+        database_message+=" after the backup hook"
+      fi
+    fi
+  fi
+  json_escape "$site_message"; local js="$REPLY"
+  json_escape "$protection_message"; local jprotection="$REPLY"
+  json_escape "$database_message"; local jdatabase="$REPLY"
+  check_rows+=("{\"id\":\"current_site\",\"label\":\"Current site selection\",\"state\":\"$site_state\",\"message\":\"$js\"}")
+  check_rows+=("{\"id\":\"protected_branch\",\"label\":\"Branch protection\",\"state\":\"$protection_state\",\"message\":\"$jprotection\"}")
+  check_rows+=("{\"id\":\"database\",\"label\":\"Database identity and consequences\",\"state\":\"$database_state\",\"message\":\"$jdatabase\"}")
+  local checks_json="[${(j:,:)check_rows}]"
+  local checked_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  print -r -- "{\"success\":true,\"data\":{\"repo\":\"$jr\",\"branch\":\"$jb\",\"path\":\"$jp\",\"verdict\":\"$verdict\",\"checked_at\":\"$checked_at\",\"checks\":$checks_json,\"database\":{\"name\":\"$jd\",\"will_drop\":$will_drop}}}"
+}
+
+bundled_removal_check() { python3 -I - "$@" <<'GROVE_PYTHON_HELPER'
+#!/usr/bin/env python3
+"""wt-removal-check — would removing this worktree lose anything?
+
+    wt-removal-check [dir]        exit 0 clear · exit 1 blocked · exit 2 could not
+                                  tell (treat as blocked), reasons on stdout
+
+Four questions, answered from git and the lease file alone; nothing is
+recorded anywhere:
+
+  1. uncommitted changes — staged, modified, untracked or ignored files
+  2. commits no remote has — or, in a repository with no remote, commits
+     that only this branch has
+  3. a live agent session — see `wt-lease`
+  4. a worktree lock — `grove lock` or `git worktree lock`
+
+An unanswered check blocks automated removal. A clear result covers local
+observations and remote-tracking refs, not a fresh network fetch.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+LIMIT = 10
+
+
+def git(directory: str, *args: str, env=None):
+    try:
+        # Size and modified time only: reading content would download every iCloud-offloaded file.
+        out = subprocess.run(["git", "--no-optional-locks", "-c", "core.checkStat=minimal", "-c", "core.trustctime=false",
+                              "-C", directory, *args], capture_output=True, env=env, timeout=20)
+    except (subprocess.SubprocessError, OSError):
+        raise RuntimeError("Git query failed: " + " ".join(args))
+    if out.returncode != 0:
+        raise RuntimeError("Git query failed: " + " ".join(args))
+    return os.fsdecode(out.stdout)
+
+
+def listing(lines, indent="      "):
+    shown = [indent + line for line in lines[:LIMIT]]
+    if len(lines) > LIMIT:
+        shown.append(f"{indent}… and {len(lines) - LIMIT} more")
+    return shown
+
+
+def head_ref(directory: str) -> str:
+    """HEAD's branch ref, also on a branch with no commits yet; "" when detached."""
+    out = subprocess.run(["git", "-C", directory, "symbolic-ref", "-q", "HEAD"], capture_output=True, text=True, timeout=20)
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def unborn(directory: str) -> bool:
+    """On a branch that has no commits yet (a new repository or an orphan worktree)."""
+    verify = subprocess.run(["git", "-C", directory, "rev-parse", "-q", "--verify", "HEAD"], capture_output=True, timeout=20)
+    return verify.returncode != 0 and bool(head_ref(directory))
+
+
+def uncommitted(directory: str, keep_ignored=False):
+    # Explicit flags: user config such as status.showUntrackedFiles=no must not hide work.
+    ignored = [] if keep_ignored else ["--ignored"]
+    status = git(directory, "status", "--porcelain", "--untracked-files=all", *ignored, "--ignore-submodules=none")
+    changes = status.splitlines()
+    entries = git(directory, "ls-files", "-v", "-z").split("\0")
+    hidden = [entry[2:] for entry in entries if entry and (entry[0] == "S" or entry[0].islower())]
+    if hidden and not unborn(directory):
+        # Compare just the flagged paths using a fresh index. Keep the user's index untouched.
+        with tempfile.TemporaryDirectory() as scratch:
+            env = dict(os.environ, GIT_INDEX_FILE=os.path.join(scratch, "index"))
+            git(directory, "-c", "core.sparseCheckout=false", "read-tree", "HEAD", env=env)
+            for start in range(0, len(hidden), 32):
+                changes.extend(git(directory, "--literal-pathspecs", "diff", "--no-ext-diff",
+                                   "--name-status", "HEAD", "--", *hidden[start:start + 32], env=env).splitlines())
+    ignored_paths = [line[3:] for line in changes if line.startswith("!! ")]
+    if ignored_paths:
+        changes = [line for line in changes if not line.startswith("!! ")]
+        changes.extend([f"{len(ignored_paths)} Git-ignored files. Choose Keep ignored files to archive them.",
+                        *listing(ignored_paths, indent="")])
+    return changes
+
+
+def unsaved_commits(directory: str):
+    if unborn(directory):
+        return []  # no commits exist, so none can be lost
+    remotes = git(directory, "remote")
+    if remotes is None:
+        return None
+    if remotes.strip():
+        exclude = ["--remotes"]
+    else:
+        head = head_ref(directory)
+        branches = (git(directory, "for-each-ref", "--format=%(refname)", "refs/heads") or "").split()
+        exclude = [ref for ref in branches if ref != head]
+    log = git(directory, "log", "--oneline", "HEAD", "--not", *exclude, "--")
+    if log is None:
+        return None
+    return [line for line in log.splitlines() if line.strip()]
+
+
+def live_lease(directory: str):
+    admin = git(directory, "rev-parse", "--absolute-git-dir")
+    if not admin:
+        return None
+    try:
+        lease = json.loads((Path(admin.strip()) / "worktree-lease.json").read_text(encoding="utf-8"))
+        expires = datetime.fromisoformat(lease["expires_at"])
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError("Lease unreadable or malformed") from exc
+    if not isinstance(lease.get("session"), str) or not isinstance(lease.get("tool"), str):
+        raise RuntimeError("Lease identity is malformed")
+    try:
+        renewed = datetime.fromisoformat(lease["renewed_at"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise RuntimeError("Lease renewal time is malformed") from exc
+    if expires.tzinfo is None or renewed.tzinfo is None or expires <= renewed:
+        raise RuntimeError("Lease expiry or renewal is invalid")
+    if expires <= datetime.now(timezone.utc):
+        return None
+    session = str(lease.get("session") or "?")
+    short = session[:8] + "…" if len(session) > 8 else session
+    try:
+        seen = datetime.fromisoformat(lease["renewed_at"]).astimezone().strftime("%H:%M")
+    except (ValueError, KeyError, TypeError):
+        seen = "?"
+    return f"{lease.get('tool', '?')} session {short}, last seen {seen}"
+
+
+def assess(directory, keep_ignored=False):
+    checks = []
+    def check(name, label, query):
+        try:
+            findings = query()
+            checks.append({"id": name, "label": label, "state": "blocked" if findings else "clear", "message": str(findings) if findings else "Check completed"})
+        except Exception as exc:
+            checks.append({"id": name, "label": label, "state": "unknown", "message": str(exc)})
+    def locks():
+        admin = Path(git(directory, "rev-parse", "--absolute-git-dir").strip())
+        common = Path(git(directory, "rev-parse", "--git-common-dir").strip())
+        if not common.is_absolute():
+            common = Path(directory) / common
+        paths = [admin / "index.lock", admin / "HEAD.lock", common / "packed-refs.lock", common / "shallow.lock"]
+        ref = head_ref(directory)
+        if ref.startswith("refs/heads/"):
+            paths.append(common / (ref + ".lock"))
+        found = []
+        for path in paths:
+            try:
+                path.stat()
+                found.append(str(path))
+            except FileNotFoundError:
+                pass
+        return "Git locks exist: " + ", ".join(found) if found else None
+    check("git_lock", "Git locks", locks)
+    def worktree_lock():
+        # `grove lock` / `git worktree lock`: the owner asked for this worktree never to be removed.
+        admin = Path(git(directory, "rev-parse", "--absolute-git-dir").strip())
+        try:
+            reason = (admin / "locked").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+        return "Locked" + (f" ({reason})" if reason else "") + "; unlock it first (grove unlock <repo> <branch>, or git worktree unlock)"
+    check("worktree_lock", "Worktree lock", worktree_lock)
+    check("uncommitted", "Uncommitted work", lambda: "\n".join(listing(uncommitted(directory, keep_ignored), indent="")))
+    check("unsaved_commits", "Commit coverage in local remote-tracking refs", lambda: "\n".join(listing(unsaved_commits(directory), indent="")))
+    check("lease", "Live agent lease", lambda: live_lease(directory))
+    verdict = "unknown" if any(c["state"] == "unknown" for c in checks) else "blocked" if any(c["state"] == "blocked" for c in checks) else "clear"
+    return {"path": directory, "verdict": verdict, "checks": checks}
+
+
+def main() -> int:
+    args = [arg for arg in sys.argv[1:] if arg not in ("--json", "--keep-ignored")]
+    directory = os.path.abspath(args[0] if args else os.getcwd())
+    result = assess(directory, "--keep-ignored" in sys.argv)
+    if "--json" in sys.argv:
+        print(json.dumps(result))
+    else:
+        print(f"Removal checks {result['verdict']}: {directory}")
+        for check in result["checks"]:
+            if check["state"] != "clear":
+                print(f"  {check['label']}: {check['message']}")
+        if result["verdict"] == "unknown":
+            print("Unknown removal safety: check failed; removal is blocked")
+        elif result["verdict"] == "clear":
+            print("No unsaved work or live lease was found using local Git observations; no live fetch was performed.")
+    return {"clear": 0, "blocked": 1, "unknown": 2}[result["verdict"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+GROVE_PYTHON_HELPER
+}
+bundled_prune_plan() { python3 -I - "$@" <<'GROVE_PYTHON_HELPER'
+#!/usr/bin/env python3
+"""Non-mutating branch plans and exact, revalidated execution for Grove."""
+import datetime
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def git(root, *args):
+    result = subprocess.run(["git", "--git-dir=" + root, *args], capture_output=True, text=True, timeout=20)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Git check failed: " + args[0])
+    return result.stdout.strip()
+
+
+def checked_out(root):
+    refs = {line[7:] for line in git(root, "worktree", "list", "--porcelain").splitlines() if line.startswith("branch ")}
+    # A bare repository's own HEAD branch has no "branch" line in that listing.
+    head = git(root, "branch", "--show-current")
+    return refs | {"refs/heads/" + head} if head else refs
+
+
+def plan(repo, root, base, protected):
+    base_sha = git(root, "rev-parse", "--verify", base + "^{commit}")
+    comparison_ref = git(root, "rev-parse", "--symbolic-full-name", base)
+    occupied = checked_out(root)
+    merged = set(git(root, "for-each-ref", "--merged=" + base_sha, "--format=%(refname)", "refs/heads/").splitlines())
+    targets, skipped = [], []
+    for line in git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/").splitlines():
+        ref, sha = line.split(" ", 1)
+        name = ref.removeprefix("refs/heads/")
+        reason = "Comparison base" if ref == comparison_ref else "Protected branch" if name in protected else "Checked out in a worktree" if ref in occupied else "Not merged into the comparison base" if ref not in merged else None
+        if reason:
+            skipped.append({"name": name, "reason": reason})
+        else:
+            targets.append({"kind": "branch", "ref": ref, "name": name, "sha": sha})
+    # Registration cleanup is intentionally excluded from this branch-only operation.
+    # A global git worktree prune could expand beyond the displayed target list.
+    return {"schema_version": 1, "repo": repo, "git_dir": os.path.realpath(root), "base_ref": base, "base_sha": base_sha,
+            "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "evidence_state": "clear",
+            "targets": targets, "skipped": skipped, "stale_registrations": []}
+
+
+def delete_confirmed(root, ref, sha, base, base_sha):
+    # Git's native worktree guard remains in charge. A transaction hook adds
+    # expected-SHA validation at the locked ref update, so branch tracking
+    # configuration cannot approve a concurrently changed, unconfirmed tip.
+    original_dir = git(root, "rev-parse", "--git-path", "hooks")
+    original = os.path.join(original_dir, "reference-transaction")
+    if not os.path.isabs(original):
+        original = os.path.join(root, original)
+    payload = {"root": root, "ref": ref, "sha": sha, "base": base, "base_sha": base_sha, "original": original}
+    hook_source = r'''#!/usr/bin/env python3
+import json,os,subprocess,sys
+p=json.loads(os.environ["GROVE_PRUNE_TRANSACTION"])
+text=sys.stdin.read()
+original=p["original"]
+if os.path.isfile(original) and os.access(original,os.X_OK):
+    result=subprocess.run([original,*sys.argv[1:]],input=text,text=True)
+    if result.returncode: sys.exit(result.returncode)
+if sys.argv[1] != "prepared": sys.exit(0)
+def git(*args):
+    result=subprocess.run(["git","--git-dir="+p["root"],*args],capture_output=True,text=True,timeout=10)
+    if result.returncode: raise RuntimeError(result.stderr.strip() or "Git safety check failed")
+    return result.stdout.strip()
+try:
+    changes=[line.split() for line in text.splitlines()]
+    if len(changes)!=1 or len(changes[0])!=3: raise RuntimeError("Unexpected branch transaction")
+    old,new,ref=changes[0]
+    if ref!=p["ref"] or old not in (p["sha"], "0"*len(p["sha"])) or len(new)!=len(p["sha"]) or any(c!='0' for c in new): raise RuntimeError("Confirmed branch changed; preview again")
+    if git("rev-parse","--verify",ref)!=p["sha"]: raise RuntimeError("Confirmed branch changed; preview again")
+    if git("rev-parse","--verify",p["base"]+"^{commit}")!=p["base_sha"]: raise RuntimeError("Comparison base changed; preview again")
+    if "branch "+ref in git("worktree","list","--porcelain").splitlines(): raise RuntimeError("Branch is now checked out")
+except Exception as error:
+    print(str(error),file=sys.stderr);sys.exit(1)
+'''
+    with tempfile.TemporaryDirectory(prefix="grove-prune-hook-") as hooks:
+        hook = Path(hooks) / "reference-transaction"
+        hook.write_text(hook_source)
+        hook.chmod(0o700)
+        env = os.environ.copy()
+        env["GROVE_PRUNE_TRANSACTION"] = json.dumps(payload)
+        result = subprocess.run(["git", "--git-dir="+root, "-c", "core.hooksPath="+hooks,
+                                 "branch", "--delete", "--force", "--", ref.removeprefix("refs/heads/")],
+                                capture_output=True, text=True, timeout=20, env=env)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or "Git refused branch deletion")
+
+
+def execute(repo, root, base, protected, filename):
+    with open(filename) as source:
+        confirmed = json.load(source)
+    if confirmed.get("schema_version") != 1 or confirmed.get("evidence_state") != "clear" or confirmed.get("repo") != repo or confirmed.get("git_dir") != os.path.realpath(root):
+        raise RuntimeError("Plan identity is invalid; preview again")
+    current = plan(repo, root, base, protected)
+    if confirmed.get("base_ref") != current["base_ref"] or confirmed.get("base_sha") != current["base_sha"]:
+        raise RuntimeError("Comparison base changed; preview again")
+    available = {(item["ref"], item["sha"]) for item in current["targets"]}
+    targets = confirmed.get("targets")
+    if not isinstance(targets, list) or len(targets) > 10000:
+        raise RuntimeError("Invalid target list")
+    seen = set()
+    for item in targets:
+        pair = (item.get("ref"), item.get("sha"))
+        if pair not in available or pair[0] in seen:
+            raise RuntimeError("A confirmed branch changed, became protected or is checked out; preview again")
+        seen.add(pair[0])
+    results = []
+    for index, item in enumerate(targets):
+        ref, sha = item["ref"], item["sha"]
+        name = ref.removeprefix("refs/heads/")
+        try:
+            # Recheck at the write boundary, then let Git enforce its checked-out-branch guard.
+            occupied = checked_out(root)
+        except (subprocess.TimeoutExpired, RuntimeError, OSError) as error:
+            # Nothing was deleted here, and a listing that failed once would fail for every later branch too.
+            reason = "Could not list worktrees, so nothing further was deleted: " + str(error)
+            results.extend({"name": rest["ref"].removeprefix("refs/heads/"), "status": "refused", "reason": reason} for rest in targets[index:])
+            break
+        try:
+            if ref in occupied:
+                results.append({"name": name, "status": "refused", "reason": "Branch is now checked out"})
+                continue
+            if git(root, "rev-parse", "--verify", ref) != sha:
+                raise RuntimeError("Confirmed branch changed; preview again")
+            delete_confirmed(root, ref, sha, base, confirmed["base_sha"])
+            results.append({"name": name, "status": "deleted"})
+        except subprocess.TimeoutExpired:
+            results.append({"name": name, "status": "unknown", "reason": "Command deadline exceeded; the branch may already have changed. Refresh before retrying"})
+        except (RuntimeError, OSError) as error:
+            results.append({"name": name, "status": "refused", "reason": str(error)})
+    return {"repo": repo, "base": base, "branches": results, "stale_refs_pruned": 0}
+
+
+def main():
+    mode, repo, root, base, protected, *rest = sys.argv[1:]
+    try:
+        data = plan(repo, root, base, protected.split()) if mode == "plan" else execute(repo, root, base, protected.split(), rest[0])
+        print(json.dumps({"success": True, "data": data}))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(json.dumps({"success": False, "error": {"code": "PLAN_UNAVAILABLE", "message": str(error)}}))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+GROVE_PYTHON_HELPER
+}
+bundled_ignored_archive() { python3 -I - "$@" <<'GROVE_PYTHON_HELPER'
+"""Preserve Git-ignored files and verify the same snapshot just before removal."""
+import gzip
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+def signature(path):
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def inventory(directory):
+    output = subprocess.check_output(["git", "--no-optional-locks", "-C", directory, "ls-files",
+                                      "--others", "--ignored", "--exclude-standard", "-z"])
+    names = sorted(filter(None, output.split(b"\0")))
+    digest = hashlib.sha256()
+    files = {}
+    for name in names:
+        relative = Path(os.fsdecode(name))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("Unexpected path in ignored-file list")
+        metadata = signature(directory / relative)
+        if not (stat.S_ISREG(metadata[2]) or stat.S_ISLNK(metadata[2])):
+            raise ValueError(f"Cannot archive special file or nested checkout: {relative}")
+        files[relative] = metadata
+        digest.update(name + b"\0" + repr(metadata).encode() + b"\0")
+    return files, digest.hexdigest()
+
+
+def receipt(digest, archive):
+    # Bind the observation to the completed archive as well as the original files.
+    metadata = signature(archive) if archive else ()
+    return hashlib.sha256((digest + repr(metadata)).encode()).hexdigest()
+
+
+def check_archive(archive, directory, files):
+    found = set()
+    with gzip.open(archive, "rb") as stream, tarfile.open(fileobj=stream, mode="r|") as saved:
+        for entry in saved:
+            name = Path(entry.name)
+            if name not in files:
+                continue  # Some systems also store filesystem metadata as separate entries.
+            dev, inode, mode, size, *_ = files[name]
+            if entry.islnk():
+                target = Path(entry.linkname)
+                valid = target in found and files[target][:2] == (dev, inode)
+            elif stat.S_ISLNK(mode):
+                valid = entry.issym() and entry.linkname == os.readlink(directory / name)
+            else:
+                valid = entry.isfile() and entry.size == size
+            if not valid:
+                raise ValueError(f"Recovery archive does not match {name}")
+            found.add(name)
+        while stream.read(1024 * 1024):
+            pass  # Verify the gzip checksum even beyond tar's end marker.
+    if found != files.keys():
+        raise ValueError("Recovery archive is missing ignored files")
+
+
+def main():
+    action, worktree, *args = sys.argv[1:]
+    directory = Path(worktree).resolve()
+    files, digest = inventory(directory)
+    if action == "verify":
+        expected, path = args
+        if receipt(digest, Path(path) if path else None) != expected:
+            raise ValueError("Ignored files or their recovery archive changed. Check again before deleting.")
+        return
+    if action != "save":
+        raise ValueError("Unknown recovery action")
+    archive = None
+    if files:
+        recovery = (Path.home() / ".grove/recovery/ignored").resolve()
+        if directory == recovery or directory in recovery.parents:
+            raise ValueError("Recovery directory would be inside the worktree")
+        recovery.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=recovery, prefix=directory.name[:80] + "-", suffix=".tar.gz.partial", delete=False) as out:
+            partial = Path(out.name)
+            archive = partial.with_suffix("")
+            try:
+                # Prefix names and use NUL delimiters. Tar preserves symlinks without following them.
+                subprocess.run(["tar", "-czf", "-", "--no-recursion", "--null", "-T", "-"],
+                               cwd=directory, input=b"".join(b"./" + os.fsencode(name) + b"\0" for name in files),
+                               stdout=out, check=True)
+                os.fsync(out.fileno())
+                check_archive(partial, directory, files)
+                os.link(partial, archive)  # Publish a complete archive without replacing an older one.
+            finally:
+                partial.unlink()
+        directory_fd = os.open(recovery, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    print(receipt(digest, archive))
+    if archive:
+        print(archive)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, EOFError, tarfile.TarError, subprocess.SubprocessError) as error:
+        sys.exit(f"Ignored-file recovery failed: {error}")
+
+GROVE_PYTHON_HELPER
+}
 # 99-main.sh - Main entry point, usage, and flag parsing
 
 usage() {
@@ -12242,9 +13583,13 @@ usage() {
   print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without creating"
   print -r -- "           ${C_DIM}--interactive, -i${C_RESET}             Guided creation wizard"
   print -r -- "  ${C_GREEN}rm${C_RESET}       ${C_DIM}<repo> [branch]${C_RESET}            Remove worktree"
+  print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without removing"
   print -r -- "  ${C_GREEN}move${C_RESET}     ${C_DIM}<repo> <branch> <new-name>${C_RESET}  Rename/move worktree"
+  print -r -- "  ${C_GREEN}lock${C_RESET}     ${C_DIM}<repo> <branch> [reason]${C_RESET}   Lock a worktree so nothing removes it"
+  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}<repo> <branch>${C_RESET}            Unlock it again"
   print -r -- "  ${C_GREEN}ls${C_RESET}       ${C_DIM}<repo>${C_RESET}                     List worktrees"
   print -r -- "  ${C_GREEN}repos${C_RESET}                               List all repositories"
+  print -r -- "  ${C_GREEN}register${C_RESET} ${C_DIM}<path>${C_RESET}                     Register an existing Git repository"
   print -r -- "  ${C_GREEN}clone${C_RESET}    ${C_DIM}<url> [name] [branch]${C_RESET}      Clone as bare repo"
   print -r -- ""
   print -r -- "${C_BOLD}GIT COMMANDS${C_RESET} ${C_DIM}(auto-detect repo/branch when run from worktree)${C_RESET}"
@@ -12259,13 +13604,16 @@ usage() {
   print -r -- "  ${C_GREEN}changes${C_RESET}  ${C_DIM}[repo] [branch]${C_RESET}            List uncommitted file changes"
   print -r -- "  ${C_GREEN}prune${C_RESET}    ${C_DIM}<repo>${C_RESET}                     Clean up stale worktrees"
   print -r -- "           ${C_DIM}--all-repos${C_RESET}                  Prune across all repositories"
+  print -r -- "  prune-plan <repo>                 Preview exact merged branch targets"
+  print -r -- "  prune-execute <repo> <plan-file>   Execute only confirmed targets"
+  print -r -- "  removal-check <repo> <branch>     Read-only authoritative removal check"
   print -r -- ""
   print -r -- "${C_BOLD}PARALLEL COMMANDS${C_RESET}"
   print -r -- "  ${C_GREEN}build-all${C_RESET} ${C_DIM}<repo>${C_RESET}                    npm run build on all"
   print -r -- "  ${C_GREEN}exec-all${C_RESET}  ${C_DIM}<repo> <cmd>${C_RESET}              Run command on all"
   print -r -- ""
   print -r -- "${C_BOLD}LARAVEL COMMANDS${C_RESET} ${C_DIM}(auto-detect when run from worktree)${C_RESET}"
-  print -r -- "  ${C_GREEN}fresh${C_RESET}    ${C_DIM}[repo] [branch]${C_RESET}            migrate:fresh + npm ci + build"
+  print -r -- "  ${C_GREEN}fresh${C_RESET}    ${C_DIM}[repo] [branch]${C_RESET}            Refresh dependencies and assets"
   print -r -- "  ${C_GREEN}migrate${C_RESET}  ${C_DIM}[repo] [branch]${C_RESET}            Run artisan migrate"
   print -r -- "  ${C_GREEN}tinker${C_RESET}   ${C_DIM}[repo] [branch]${C_RESET}            Run artisan tinker"
   print -r -- ""
@@ -12299,13 +13647,13 @@ usage() {
   print -r -- "  ${C_GREEN}upgrade${C_RESET}                             Self-update grove to latest version"
   print -r -- "  ${C_GREEN}report${C_RESET}   ${C_DIM}<repo> [--output <file>]${C_RESET}  Generate markdown status report"
   print -r -- "  ${C_GREEN}cleanup-herd${C_RESET}                        Remove orphaned Herd nginx configs"
-  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}[repo]${C_RESET}                    Remove stale git lock files"
+  print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}[repo]${C_RESET}                    Remove stale git lock files (no branch given)"
   print -r -- "  ${C_GREEN}share-deps${C_RESET} ${C_DIM}[enable|disable|status]${C_RESET} Share vendor/node_modules"
   print -r -- ""
   print -r -- "${C_BOLD}SERVICE MANAGEMENT${C_RESET} ${C_DIM}(optional - for Laravel queue/scheduler management)${C_RESET}"
   print -r -- "  ${C_GREEN}services${C_RESET} ${C_DIM}[subcommand]${C_RESET}                  Manage app services"
   print -r -- "           ${C_DIM}status, start, stop, restart, add, remove, apps,${C_RESET}"
-  print -r -- "           ${C_DIM}horizon, logs, doctor${C_RESET}"
+  print -r -- "           ${C_DIM}horizon, logs, doctor, switch${C_RESET}"
   print -r -- ""
   print -r -- "${C_BOLD}FLAGS${C_RESET}"
   print -r -- "  ${C_YELLOW}-q, --quiet${C_RESET}          Suppress informational output"
@@ -12313,10 +13661,12 @@ usage() {
   print -r -- "  ${C_YELLOW}-i, --interactive${C_RESET}    Launch interactive worktree creation wizard"
   print -r -- "  ${C_YELLOW}--json${C_RESET}               Output in JSON format"
   print -r -- "  ${C_YELLOW}--pretty${C_RESET}             Pretty-print JSON output with colours"
-  print -r -- "  ${C_YELLOW}--dry-run${C_RESET}            Preview actions without executing (grove add)"
+  print -r -- "  ${C_YELLOW}--dry-run${C_RESET}            Preview actions without executing (grove add, rm, clean)"
   print -r -- "  ${C_YELLOW}-t, --template${C_RESET}       Apply template when creating worktree"
+  print -r -- "  ${C_YELLOW}--allow-protected${C_RESET}    Allow removing a protected branch's worktree, nothing else (with rm)"
   print -r -- "  ${C_YELLOW}--delete-branch${C_RESET}      Delete branch when removing worktree"
   print -r -- "  ${C_YELLOW}--path=<path>${C_RESET}        Remove a detached worktree by its folder (with rm)"
+  print -r -- "  ${C_YELLOW}--keep-ignored${C_RESET}       Archive ignored files before removing a worktree"
   print -r -- "  ${C_YELLOW}--drop-db${C_RESET}            Drop database when removing worktree"
   print -r -- "  ${C_YELLOW}--no-backup${C_RESET}          Skip database backup when removing worktree"
   print -r -- "  ${C_YELLOW}--no-cache${C_RESET}           Bypass fetch cache (always fetch fresh)"
@@ -12433,9 +13783,17 @@ parse_flags() {
     esac
     if (( user_cmd_at > 0 && ${#REMAINING_ARGS[@]} >= user_cmd_at )) && [[ "$1" == -?* ]]; then
       case "$1" in
-        --|--json|--pretty) ;;
-        -q|--quiet|-f|--force|-i|--interactive|--delete-branch|--drop-db|--no-backup|--path=*|\
-        --dry-run|--check|--all-repos|--recovery|--no-cache|--refresh|--template=*|-t|\
+        --json|--pretty)
+          if (( ${#REMAINING_ARGS[@]} > user_cmd_at )); then
+            [[ "$1" == --json ]] && JSON_OUTPUT=true
+            REMAINING_ARGS+=("$1")
+            shift
+            continue
+          fi
+          ;;
+        --) ;;
+        -q|--quiet|-f|--force|--allow-protected|-i|--interactive|--delete-branch|--drop-db|--no-backup|--path=*|\
+        --dry-run|--check|--all-repos|--recovery|--no-cache|--refresh|--template=*|--template|-t|\
         --dir|--dir=*|--as|--as=*|-v|--version|-h|--help)
           setup_colors
           die "'$1' after the command is ambiguous (it is also a grove flag). Put the command after '--': grove ${REMAINING_ARGS[1]} … -- <command>"
@@ -12450,9 +13808,11 @@ parse_flags() {
     case "$1" in
       -q|--quiet) QUIET=true ;;
       -f|--force) FORCE=true ;;
+      --allow-protected) ALLOW_PROTECTED=true ;;
       -i|--interactive) INTERACTIVE=true ;;
       --json) JSON_OUTPUT=true ;;
       --delete-branch) DELETE_BRANCH=true ;;
+      --keep-ignored) KEEP_IGNORED=true ;;
       --drop-db) DROP_DB=true ;;
       --path=*) RM_PATH="${1#--path=}" ;;
       --no-backup) NO_BACKUP=true ;;
@@ -12470,11 +13830,11 @@ parse_flags() {
           die "Template name cannot be empty"
         fi
         ;;
-      -t)
+      -t|--template)
         shift
         if [[ -z "${1:-}" || "$1" == -* ]]; then
           setup_colors
-          die "Template name required after -t flag"
+          die "Template name required after the template flag"
         fi
         GROVE_TEMPLATE="$1"
         ;;
@@ -12529,7 +13889,15 @@ parse_flags() {
         done
         break
         ;;
-      -*) setup_colors; die "Unknown flag: $1" ;;
+      -*)
+        local arg
+        for arg in "$@"; do
+          [[ "$arg" == -- ]] && break
+          [[ "$arg" == --json ]] && JSON_OUTPUT=true
+        done
+        setup_colors
+        die "Unknown flag: $1"
+        ;;
       *) REMAINING_ARGS+=("$1") ;;
     esac
     shift
@@ -12561,6 +13929,20 @@ main() {
   local cmd="${1:-}"
   shift || true
 
+  # Only these commands can preview. Any other would ignore the flag and act
+  # for real, so refuse it rather than let a "preview" change things.
+  if [[ "$DRY_RUN" == true ]]; then
+    case "$cmd" in
+      add|rm|clean|help|"") ;;
+      *) die "--dry-run is not supported by 'grove $cmd' (only add, rm and clean)" ;;
+    esac
+  fi
+
+  if [[ "$KEEP_IGNORED" == true ]]; then
+    [[ "$cmd" == rm || "$cmd" == removal-check ]] || die "--keep-ignored applies only to rm and removal-check"
+    [[ "$FORCE" != true ]] || die "--keep-ignored cannot be combined with force"
+  fi
+
   # Handle interactive mode for add command
   if [[ "$INTERACTIVE" == true ]]; then
     if [[ -z "$cmd" || "$cmd" == "add" ]]; then
@@ -12579,6 +13961,7 @@ main() {
     pull)         cmd_pull "$@" ;;
     pull-all)     cmd_pull_all "$@" ;;
     sync)         cmd_sync "$@" ;;
+    register)     cmd_register "$@" ;;
     clone)        cmd_clone "$@" ;;
     code)         cmd_code "$@" ;;
     open)         cmd_open "$@" ;;
@@ -12589,7 +13972,8 @@ main() {
     templates)    cmd_templates "$@" ;;
     doctor)       cmd_doctor "$@" ;;
     cleanup-herd) cmd_cleanup_herd "$@" ;;
-    unlock)       cmd_unlock "$@" ;;
+    lock)         cmd_lock "$@" ;;
+    unlock)       if (( $# >= 2 )); then cmd_unlock_worktree "$@"; else cmd_unlock "$@"; fi ;;
     fresh)        cmd_fresh "$@" ;;
     migrate)      cmd_migrate "$@" ;;
     restructure)  cmd_restructure "$@" ;;
@@ -12614,6 +13998,9 @@ main() {
     dashboard)    cmd_dashboard "$@" ;;
     setup)        cmd_setup "$@" ;;
     config)       cmd_config "$@" ;;
+    prune-plan)   cmd_prune_plan "$@" ;;
+    prune-execute) cmd_prune_execute "$@" ;;
+    removal-check) cmd_removal_check "$@" ;;
     group)        cmd_group "$@" ;;
     share-deps)   cmd_share_deps "$@" ;;
     services)     cmd_services "$@" ;;

@@ -3,12 +3,40 @@
 
 # cmd_config — Show current grove configuration
 cmd_config() {
+  local repo="${1:-}" git_dir=""
+  if [[ -n "$repo" ]]; then
+    validate_name "$repo" "repository"
+    git_dir="$(git_dir_for "$repo")"
+    ensure_bare_repo "$git_dir"
+    load_repo_config "$git_dir"
+  fi
+  # Record sources separately from values: resolution remains in load_config.
+  local -A sources
+  local key config_source
+  for key in HERD_ROOT DEFAULT_BASE PROTECTED_BRANCHES GROVE_HOOKS_DIR DB_CREATE DB_HOST DB_USER GROVE_URL_SUBDOMAIN; do sources[$key]=default; done
+  _record_config_source() {
+    local entry="$1"
+    [[ -n "${sources[$entry]-}" ]] || return 0
+    [[ "$entry" == HERD_ROOT && -n "${_GROVE_ENV_HERD_ROOT:-}" ]] && return 0
+    sources[$entry]="$config_source"
+  }
+  config_source="${GROVE_CONFIG:-$HOME/.groverc}"
+  _read_config_pairs "$config_source" _record_config_source
+  config_source="$HERD_ROOT/.groveconfig"
+  _read_config_pairs "$config_source" _record_config_source
+  if [[ -n "$git_dir" ]]; then
+    _record_repo_config_source() {
+      case "$1" in DEFAULT_BASE|PROTECTED_BRANCHES|GROVE_URL_SUBDOMAIN) sources[$1]="$git_dir/.groveconfig" ;; esac
+    }
+    _read_config_pairs "$git_dir/.groveconfig" _record_repo_config_source
+  fi
+  [[ -n "${_GROVE_ENV_HERD_ROOT:-}" ]] && sources[HERD_ROOT]=environment
   # Gather configuration values from environment/defaults
   local default_base="${DEFAULT_BASE:-main}"
   local protected="${PROTECTED_BRANCHES:-staging main master}"
   local config_dir="${GROVE_CONFIG_DIR:-$HOME/.grove}"
   local hooks_dir="${GROVE_HOOKS_DIR:-$config_dir/hooks}"
-  local repos_dir="${GROVE_REPOS_DIR:-$HOME/Code}"
+  local repos_dir="$HERD_ROOT"
   local hooks_enabled="true"
   [[ -d "$hooks_dir" ]] || hooks_enabled="false"
 
@@ -27,7 +55,9 @@ cmd_config() {
       local -a branches=("${=protected}")  # Split on whitespace
       local json_parts=()
       for b in "${branches[@]}"; do
-        [[ -n "$b" ]] && json_parts+=("\"$b\"")
+        [[ -n "$b" ]] || continue
+        json_escape "$b"
+        json_parts+=("\"$REPLY\"")
       done
       protected_json="[${(j:,:)json_parts}]"
     fi
@@ -43,7 +73,13 @@ cmd_config() {
     if [[ -n "$url_sub" ]]; then
       json_escape "$url_sub"; url_sub_json="\"$REPLY\""
     fi
-    print -r -- "{\"success\": true, \"data\": {\"default_base_branch\": \"$_je_base\", \"protected_branches\": $protected_json, \"config_dir\": \"$_je_cdir\", \"hooks_dir\": \"$_je_hdir\", \"repos_dir\": \"$_je_rdir\", \"hooks_enabled\": $hooks_enabled, \"database\": {\"enabled\": $db_enabled, \"host\": \"$_je_dbh\", \"user\": \"$_je_dbu\"}, \"herd_enabled\": $herd_enabled, \"url_subdomain\": $url_sub_json}}"
+    local -a source_parts=()
+    for key in ${(ok)sources}; do
+      json_escape "${sources[$key]}"
+      source_parts+=("\"$key\":\"$REPLY\"")
+    done
+    local sources_json="{${(j:,:)source_parts}}"
+    print -r -- "{\"success\": true, \"data\": {\"default_base_branch\": \"$_je_base\", \"protected_branches\": $protected_json, \"config_dir\": \"$_je_cdir\", \"hooks_dir\": \"$_je_hdir\", \"repos_dir\": \"$_je_rdir\", \"herd_root\": \"$_je_rdir\", \"config_sources\": $sources_json, \"hooks_enabled\": $hooks_enabled, \"database\": {\"enabled\": $db_enabled, \"host\": \"$_je_dbh\", \"user\": \"$_je_dbu\"}, \"herd_enabled\": $herd_enabled, \"url_subdomain\": $url_sub_json}}"
   else
     print -r -- "grove Configuration"
     print -r -- "================"
@@ -214,7 +250,7 @@ cmd_alias() {
         # grep returns 1 when no lines match (file now empty) — that is fine.
         # Only overwrite the original when grep did not hit a real error (rc>=2).
         rewrite_status=0
-        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_ALIASES_FILE"
         else
@@ -239,7 +275,7 @@ cmd_alias() {
       if grep -q "^${alias_name}=" "$GROVE_ALIASES_FILE" 2>/dev/null; then
         local temp_file; temp_file="$(mktemp)"
         rewrite_status=0
-        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${alias_name}=" "$GROVE_ALIASES_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_ALIASES_FILE"
           ok "Alias removed: ${C_YELLOW}$alias_name${C_RESET}"
@@ -503,17 +539,11 @@ DB_HOST="$db_host"
 DB_USER="$db_user"
 EOF
 
-    # Only write password if provided. The config parser ends a quoted value
-    # at its first matching quote, so pick the quote the password lacks.
     if [[ -n "$db_password" ]]; then
       warn "   Database password will be stored in plain text"
-      if [[ "$db_password" != *'"'* ]]; then
-        print -r -- "DB_PASSWORD=\"$db_password\"" >> "$config_file"
-      elif [[ "$db_password" != *"'"* ]]; then
-        print -r -- "DB_PASSWORD='$db_password'" >> "$config_file"
-      else
-        warn "   The password contains both ' and \" and cannot be stored; set DB_PASSWORD in the environment instead"
-      fi
+      db_password="${db_password//\\/\\\\}"
+      db_password="${db_password//\"/\\\"}"
+      print -r -- "DB_PASSWORD=\"$db_password\"" >> "$config_file"
     fi
 
     cat >> "$config_file" << EOF
@@ -633,7 +663,7 @@ cmd_group() {
         local temp_file="$(mktemp)"
         # grep rc 1 means no remaining lines (fine); only rc>=2 is a real error.
         rewrite_status=0
-        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_GROUPS_FILE"
         else
@@ -658,7 +688,7 @@ cmd_group() {
       if grep -q "^${group_name}=" "$GROVE_GROUPS_FILE" 2>/dev/null; then
         local temp_file; temp_file="$(mktemp)"
         rewrite_status=0
-        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" > "$temp_file" || rewrite_status=$?
+        grep -v "^${group_name}=" "$GROVE_GROUPS_FILE" >| "$temp_file" || rewrite_status=$?
         if (( rewrite_status <= 1 )); then
           mv "$temp_file" "$GROVE_GROUPS_FILE"
           ok "Group removed: ${C_YELLOW}@$group_name${C_RESET}"

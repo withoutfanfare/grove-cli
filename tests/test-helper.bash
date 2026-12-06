@@ -9,6 +9,17 @@ export GROVE_ROOT
 setup_test_environment() {
   TEST_TEMP_DIR="$(mktemp -d)"
   export TEST_TEMP_DIR
+  export HOME="$TEST_TEMP_DIR/home" GROVE_TEST_BIN="$TEST_TEMP_DIR/guard-bin"
+  export HERD_CONFIG="$TEST_TEMP_DIR/herd-config" GROVE_SKIP_HERD=true
+  export GROVE_DB_HOST=grove-test.invalid DB_HOST=grove-test.invalid
+  mkdir -p "$HOME" "$GROVE_TEST_BIN"
+  # Never send Apple events, control the host Herd instance or connect to MySQL.
+  # Individual tests can place their recording stubs ahead of these defaults.
+  local program
+  for program in osascript herd mysql mysqldump; do
+    ln -s /usr/bin/false "$GROVE_TEST_BIN/$program"
+  done
+  export PATH="$GROVE_TEST_BIN:$PATH"
   export HERD_ROOT="$TEST_TEMP_DIR/Herd"
   mkdir -p "$HERD_ROOT"
 
@@ -18,6 +29,14 @@ setup_test_environment() {
   # picks up ~/.groverc and looks for repos in the wrong HERD_ROOT.
   export GROVE_CONFIG="$TEST_TEMP_DIR/test.groverc"
   : > "$GROVE_CONFIG"
+
+  # Keep git hermetic too: the developer's global git config can ignore files
+  # (a global '*.env' rule hides an untracked .env from `git status`), sign
+  # commits or rename the default branch. Tests get an identity and nothing
+  # else. excludesFile is set because git otherwise falls back to
+  # ~/.config/git/ignore.
+  export GIT_CONFIG_GLOBAL="$TEST_TEMP_DIR/gitconfig"
+  printf '[user]\n\tname = Grove Test\n\temail = test@example.invalid\n[core]\n\texcludesFile = /dev/null\n' > "$GIT_CONFIG_GLOBAL"
 
   # Create a minimal test hooks directory
   export GROVE_HOOKS_DIR="$TEST_TEMP_DIR/.grove/hooks"
@@ -110,138 +129,14 @@ extract_feature_name() {
   fi
 }
 
-# Generate database name from repo and branch
-# Mirrors the real db_name_for() from lib/05-database.sh
-db_name_for() {
-  local repo="$1"
-  local branch="$2"
-  # Defence-in-depth: strip backticks so the name can never break out of a
-  # `quoted` MySQL identifier even if a caller bypasses upstream validation.
-  repo="${repo//\`/}"
-  branch="${branch//\`/}"
-  local slug
-  slug="$(slugify_branch "$branch")"
-
-  # Replace dashes with underscores for MySQL compatibility
-  local db_name="${repo}__${slug}"
-  db_name="${db_name//-/_}"
-
-  # MySQL database name limit is 64 characters
-  if (( ${#db_name} > 64 )); then
-    # Truncate and add hash suffix for uniqueness
-    local hash
-    hash="$(echo -n "$slug" | { md5sum 2>/dev/null || md5 2>/dev/null; } | cut -c1-8)"
-    # Guard against an empty hash (no md5sum/md5 available): fall back to a
-    # length-based suffix so distinct long names cannot collapse to the same name.
-    if [[ -z "$hash" ]]; then
-      hash="${#slug}"
-    fi
-    # Reserve space: 10 chars for "__" + 8-char hash (2 + 8 = 10)
-    local max_repo_len=$((64 - 10))
-
-    # Ensure at least 5 chars of repo name preserved
-    if (( ${#repo} < max_repo_len )); then
-      max_repo_len=${#repo}
-    fi
-    if (( max_repo_len < 5 )); then
-      max_repo_len=5
-    fi
-
-    local truncated_repo="${repo:0:$max_repo_len}"
-    db_name="${truncated_repo}__${hash}"
-    db_name="${db_name//-/_}"
-  fi
-
-  echo "$db_name"
+# Exercise the production Zsh naming functions from BATS.
+grove_naming() {
+  zsh -fc 'source "$GROVE_ROOT/lib/03-paths.sh"; source "$GROVE_ROOT/lib/05-database.sh"; "$@"' _ "$@"
 }
-
-# Generate SSL-safe site name for a worktree's domain
-# Mirrors the real site_name_for() from lib/03-paths.sh
-site_name_for() {
-  local repo="$1"
-  local branch="$2"
-
-  # Budget = full-hostname ceiling minus the parts that are NOT the label
-  # (".test", a safety buffer, and "<subdomain>." when set). Mirrors lib/03-paths.sh.
-  local max_hostname="${GROVE_MAX_HOSTNAME:-60}"
-  local safety_buffer=4
-  local reserved=$(( 5 + safety_buffer ))
-  if [[ -n "${GROVE_URL_SUBDOMAIN:-}" ]]; then
-    reserved=$(( reserved + ${#GROVE_URL_SUBDOMAIN} + 1 ))
-  fi
-  local computed_max=$(( max_hostname - reserved ))
-  (( computed_max < 10 )) && computed_max=10
-  local max_length="${3:-$computed_max}"
-
-  local site_name
-
-  # For main branches, use the repo name
-  if [[ "$branch" == "staging" || "$branch" == "main" || "$branch" == "master" ]]; then
-    site_name="$repo"
-  else
-    # Use the FULL slugified branch so distinct branches that share a final
-    # segment (e.g. alice/dashboard and bob/dashboard) get distinct site names
-    # and never collide on directory, URL, or database.
-    site_name="$(slugify_branch "$branch")"
-  fi
-
-  # Guard against an empty or all-separator slug producing https://.test or the
-  # worktrees root. Fall back to a deterministic hash of the original branch.
-  if [[ -z "$site_name" ]]; then
-    local fallback_hash
-    fallback_hash="$(printf '%s' "$branch" | { md5sum 2>/dev/null || md5 2>/dev/null; } | cut -c1-8)"
-    site_name="wt-${fallback_hash}"
-  fi
-
-  # If within limit, return as-is
-  if (( ${#site_name} <= max_length )); then
-    echo "$site_name"
-    return 0
-  fi
-
-  # Need to truncate - append hash for uniqueness
-  local full_slug
-  full_slug="$(slugify_branch "$branch")"
-  local hash_suffix
-  hash_suffix="$(echo -n "$full_slug" | { md5sum 2>/dev/null || md5 2>/dev/null; } | cut -c1-6)"
-  local suffix_len=7  # "-" + 6-char hash
-  local available=$(( max_length - suffix_len ))
-
-  local truncated="${site_name:0:$available}"
-  # Remove trailing dash if present
-  truncated="${truncated%-}"
-  echo "${truncated}-${hash_suffix}"
-}
-
-# Generate worktree path
-# Mirrors the real worktree_path_for() from lib/03-paths.sh
-worktree_path_for() {
-  local repo="$1"
-  local branch="$2"
-  local site_name
-  site_name="$(site_name_for "$repo" "$branch")"
-  echo "${HERD_ROOT}/${repo}-worktrees/${site_name}"
-}
-
-# Keep grove_path_for as an alias for backward compatibility in tests
-grove_path_for() {
-  worktree_path_for "$@"
-}
-
-# Generate URL for worktree
-# Mirrors the real url_for() from lib/03-paths.sh
-url_for() {
-  local repo="$1"
-  local branch="$2"
-  local site_name
-  site_name="$(site_name_for "$repo" "$branch")"
-
-  if [[ -n "${GROVE_URL_SUBDOMAIN:-}" ]]; then
-    echo "https://${GROVE_URL_SUBDOMAIN}.${site_name}.test"
-  else
-    echo "https://${site_name}.test"
-  fi
-}
+db_name_for() { grove_naming db_name_for "$@"; }
+site_name_for() { grove_naming site_name_for "$@"; }
+worktree_path_for() { grove_naming worktree_path_for "$@"; }
+url_for() { grove_naming url_for "$@"; }
 
 # JSON escape function
 json_escape() {

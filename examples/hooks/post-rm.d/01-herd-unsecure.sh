@@ -21,33 +21,18 @@ fi
 # Default HERD_CONFIG if not set by config loader
 HERD_CONFIG="${HERD_CONFIG:-$HOME/Library/Application Support/Herd/config}"
 
-# Get site name from path (last component)
+source "$SCRIPT_DIR/../_lib/herd-site.sh" || exit 1
 site_name="${GROVE_PATH##*/}"
-
-# Extract full domain from GROVE_URL to detect subdomain prefix
-full_domain="${GROVE_URL#https://}"
-full_domain="${full_domain#http://}"
-base_domain="${site_name}.test"
-
-# Determine if GROVE_URL includes a subdomain prefix
-subdomain_site=""
-if [[ -n "$full_domain" && "$full_domain" != "$base_domain" ]]; then
-  subdomain_site="${full_domain%.test}"
-fi
-
-# Unsecure the base site
-herd unsecure "$site_name" >/dev/null 2>&1 || true
-
-# Unsecure the subdomain site if applicable
-if [[ -n "$subdomain_site" ]]; then
-  herd unsecure "$subdomain_site" >/dev/null 2>&1 || true
-fi
 
 # Clean up Herd nginx configs and certificates
 # This prevents nginx from failing due to stale configs
 _cleanup_herd_site() {
   local domain="$1"
   local name="$2"
+
+  grove_herd_site owned "$name" "$GROVE_PATH" || return 1
+  herd unsecure "$name" >/dev/null 2>&1 || return 1
+  grove_herd_site owned "$name" "$GROVE_PATH" || return 1
 
   # Remove nginx config
   local nginx_config="$HERD_CONFIG/valet/Nginx/$domain"
@@ -65,16 +50,8 @@ _cleanup_herd_site() {
   [[ -L "$site_link" ]] && rm -f "$site_link" 2>/dev/null
 }
 
-# Clean up base site
-_cleanup_herd_site "$base_domain" "$site_name"
-
-# Clean up subdomain site if applicable
-if [[ -n "$subdomain_site" ]]; then
-  subdomain_domain="${subdomain_site}.test"
-  _cleanup_herd_site "$subdomain_domain" "$subdomain_site"
-  echo "  Cleaned up Herd config for ${site_name} and ${subdomain_site}"
-else
-  echo "  Cleaned up Herd config for ${site_name}"
+_cleanup_herd_site "${site_name}.test" "$site_name" || exit 1
+if [[ -n "${GROVE_URL_SUBDOMAIN:-}" ]]; then
+  subdomain_site="${GROVE_URL_SUBDOMAIN}.${site_name}"
+  _cleanup_herd_site "${subdomain_site}.test" "$subdomain_site" || exit 1
 fi
-
-exit 0

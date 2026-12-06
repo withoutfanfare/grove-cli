@@ -1,6 +1,6 @@
 # grove Detailed Setup Guide
 
-A slightly longer, slightly more comforting guide for installing and getting started with `grove` (v4.1.0). It spells out every step — prerequisites, both install routes, the setup wizard, your first worktree, the everyday commands, configuration, hooks, uninstalling, and a troubleshooting section keyed to real failure modes. It is aimed at someone installing `grove` for the first time who wants the full picture before they start.
+A slightly longer, slightly more comforting guide for installing and getting started with `grove` (v4.2.1). It spells out every step — prerequisites, both install routes, the setup wizard, your first worktree, the everyday commands, configuration, hooks, uninstalling, and a troubleshooting section keyed to real failure modes. It is aimed at someone installing `grove` for the first time who wants the full picture before they start.
 
 A couple of terms used throughout:
 

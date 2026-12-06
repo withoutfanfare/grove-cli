@@ -27,7 +27,7 @@
 - Keep multiple branches open at the same time, each in its own folder
 - Create and clean worktrees with one command
 - Optional Laravel Herd URLs, database setup, and artisan shortcuts
-- Safe by default: health checks, branch protection, mismatch warnings
+- Safe by default: health checks, branch protection, mismatch warnings, and `grove lock` for worktrees that must never be removed
 - Batch commands for pulling, building, and syncing across worktrees
 - Optional service management for Horizon, Reverb, and schedulers
 
@@ -108,6 +108,14 @@ A few terms used below:
    grove add example-app staging
    ```
 
+   **Register an existing checkout or bare repository**
+
+   ```bash
+   grove register /path/to/example-app
+   ```
+
+   Select the repository root. Grove adds a link to its Git directory under `HERD_ROOT`, so the existing checkout stays in place. The same path can be registered again. A different repository using the same name is refused.
+
 3. **Jump in**
    ```bash
    cd "$(grove switch example-app staging)"
@@ -135,9 +143,9 @@ Normally, you have one working directory per repository. If you're working on a 
 ~/Herd/
 ├── example-app.git/                    # Bare repo (stores all git data)
 └── example-app-worktrees/              # Worktrees organised by repo
-    ├── example-app/                    # staging branch
-    ├── login/                          # feature/login branch
-    └── bugfix-123/                     # bugfix/123 branch
+    ├── example-app-staging-a7a1a7f0a225/
+    ├── example-app-feature-login-4912dd0d3e6b/
+    └── example-app-bugfix-123-ecfe2fe56af9/
 ```
 
 Each worktree is a fully functional working directory with its own `.env`, `vendor/`, `node_modules/`, etc. You can have them all running simultaneously with different URLs in Laravel Herd.
@@ -157,15 +165,15 @@ Think of each worktree as a **dedicated workspace** for one branch:
 
 | Directory | Branch | Purpose |
 |-----------|--------|---------|
-| `example-app-worktrees/example-app` | `staging` | Integration testing, merges |
-| `example-app-worktrees/login` | `feature/login` | Login feature development |
-| `example-app-worktrees/bugfix-cart` | `bugfix/cart` | Cart bug fix |
+| `example-app-worktrees/example-app-staging-a7a1a7f0a225` | `staging` | Integration testing, merges |
+| `example-app-worktrees/example-app-feature-login-4912dd0d3e6b` | `feature/login` | Login feature development |
+| `example-app-worktrees/example-app-bugfix-cart-7d12c3103afd` | `bugfix/cart` | Cart bug fix |
 
 You don't "switch branches" -- you **switch worktrees**.
 
 If you accidentally ran `git checkout` inside a worktree, `grove status` will warn you. Fix it:
 ```bash
-cd ~/Herd/example-app-worktrees/login
+cd ~/Herd/example-app-worktrees/example-app-feature-login-4912dd0d3e6b
 git checkout feature/login              # Put the right branch back
 ```
 
@@ -191,10 +199,17 @@ grove add example-app staging
 grove add example-app feature/login
 grove add example-app feature/api origin/staging
 grove add -i                                          # interactive wizard (also: grove -i; needs fzf)
-grove add example-app feature/api --template=backend  # use template
+grove add example-app feature/api --template=backend  # use template (also: -t backend)
+grove add example-app feature/very-long-branch-name --dir short  # short folder/URL/DB name (alias: --as)
+grove add example-app feature/api --dry-run           # preview without creating
 grove move example-app feature/login login
 grove rm example-app feature/login
+grove rm --dry-run example-app feature/login          # preview without removing
 grove rm --drop-db --delete-branch example-app feature/login
+grove rm --allow-protected example-app staging        # remove a protected branch's worktree
+grove rm --path=/path/to/detached-worktree example-app  # remove a detached worktree by its folder
+grove lock example-app feature/login "Still working on it"  # rm refuses it, even with -f
+grove unlock example-app feature/login
 
 # Navigate
 # cd / code / open auto-detect the repo + branch when run from inside a worktree.
@@ -210,6 +225,7 @@ grove ls example-app
 grove status example-app
 grove dashboard
 grove info example-app feature/login
+grove fetch example-app                               # refresh remote refs only (no checkout)
 grove pull example-app feature/login
 grove pull-all example-app
 grove sync example-app feature/login
@@ -219,6 +235,9 @@ grove log example-app feature/login -n 10
 grove changes example-app feature/login
 grove branches example-app
 grove prune example-app
+grove prune-plan example-app                          # JSON preview of exact merged branch targets
+grove prune-execute example-app plan.json             # remove only the targets in a confirmed plan
+grove removal-check example-app feature/login         # read-only removal verdict (JSON)
 grove recent 10
 grove health example-app
 grove report example-app                              # markdown status report
@@ -261,7 +280,7 @@ grove templates
 grove repair example-app
 grove restructure example-app               # migrate worktrees to the nested layout shown above
 grove cleanup-herd
-grove unlock example-app
+grove unlock example-app                    # no branch: clear stale git lock files
 grove share-deps status
 grove upgrade
 ```
@@ -302,7 +321,7 @@ grove add example-app feature/colleague-work
 # Open it up
 cd "$(grove switch example-app feature/colleague-work)"
 
-# Reset to clean state if needed
+# Refresh dependencies and assets, preserving the database
 grove fresh example-app feature/colleague-work
 
 # When done reviewing, clean up
@@ -455,13 +474,16 @@ For full setup, config format, and troubleshooting, see [docs/guides/services.md
 | `-i, --interactive` | Launch interactive worktree creation wizard |
 | `--json` | Output in JSON format (machine-readable data contract, consumed by scripts and the grove-app desktop application) |
 | `--pretty` | Pretty-print JSON output with colours (needs `jq`) |
-| `--dry-run` | Preview actions without executing (`grove add`) |
+| `--dry-run` | Preview actions without executing (`grove add`, `rm`, `clean`) |
+| `--allow-protected` | Allow removing a protected branch's worktree, nothing else (with `rm`) |
 | `--delete-branch` | Delete branch when removing worktree |
+| `--keep-ignored` | With `removal-check` or `rm`, allow ignored files to be kept in a private compressed archive. Removal verifies the archive before deleting and reports its path in `ignored_archive`. |
+| `--path=<path>` | Remove a detached worktree by its folder (with `rm`) |
 | `--drop-db` | Drop database when removing worktree |
 | `--no-backup` | Skip database backup when removing worktree |
 | `--no-cache` | Bypass the fetch cache (always fetch fresh) |
 | `--refresh` | Clear the fetch cache before running the command |
-| `--template=<name>` | Apply template when creating worktree |
+| `--template=<name>`, `-t <name>` | Apply template when creating worktree |
 | `--all-repos` | Broaden `prune` / `pull-all` / `build-all` / `exec-all` to all repositories |
 | `-v, --version` | Show version (add `--check` to check for updates) |
 
@@ -469,6 +491,7 @@ Some flags are specific to a single command but still accepted on the command li
 
 | Flag | Used by |
 |------|---------|
+| `--dir <name>`, `--as <name>` | `grove add` — custom folder name; the Herd URL and database follow it, the git branch stays the same |
 | `--output <file>` | `grove report` — write the report to a file instead of stdout |
 | `-n N` | `grove log` — limit the number of commits shown (default 5) |
 | `--recovery` | `grove repair` — attempt more aggressive recovery |
@@ -522,9 +545,18 @@ git stash
 
 ### Can't remove staging/main/master worktree
 
-Protected branches require the force flag:
+Protected branches need `--allow-protected`, which lifts only that check:
 ```bash
-grove rm -f example-app staging
+grove rm --allow-protected example-app staging
+```
+`-f` also works, but it overrides more: it forces git to remove the folder even with untracked files, removes a worktree the live site (`-current` link) points at, and, with `--drop-db`, goes ahead without any database backup or drop when grove cannot tell which database is the worktree's. Neither flag bypasses the removal gate or a lock.
+
+### `WORKTREE_LOCKED`: the worktree is locked
+
+Someone locked it (`grove lock`, `git worktree lock`, or a tool such as Supacode) so it would not be removed. `-f` does not override a lock. If you really mean to remove it:
+```bash
+grove unlock example-app feature/login
+grove rm example-app feature/login
 ```
 
 ### Database not created
@@ -586,10 +618,18 @@ gcd() {
 
 ### Database per worktree
 
-grove core never creates databases; the bundled example hooks do, when `DB_CREATE=true` and the hooks are installed. `DB_CREATE` and `DB_BACKUP` are gates: when enabled, the reference helpers shipped in `examples/hooks/` (invoked by your lifecycle hooks) create and back up a per-worktree database named `<repo>__<branch_slug>` (the *slug* is the filesystem-safe form of the branch name):
-- `example-app` + `feature/login` = `example_app__feature_login`
+The bundled database hook creates a database when `DB_CREATE=true`. New databases have a readable prefix and a 12-character hash of the original repository and branch names. For example, `example-app` and `feature/login` use `example_app__feature_login__4912dd0d3e6b`. An alias changes the readable prefix. MySQL names stay within 64 characters.
 
-Install the example database hooks and set `DB_DATABASE` in your project's `.env.example` (the file the `post-add` database hook reads to know which database to create), and the hooks handle the rest. See also [Database not created](#database-not-created) in Troubleshooting.
+### Migration plan for existing folders, sites and databases
+
+Grove applies the new names on creation. Existing worktrees use their registered Git paths. The per-worktree `grove-database` record takes priority, followed by a literal `DB_DATABASE` in the worktree’s `.env`. A legacy worktree at its original standard path can still use its old generated name.
+
+1. Inventory one repository at a time with `grove ls <repo> --json` and `grove info <repo> <branch> --json`. Record the Git path, actual Herd link targets (including subdomains), URL, database and any live-site selector. Check for another repository using each name.
+2. Leave shared or unverified names in place until an owner confirms every consumer. For an optional rename, preview the proposed names with `grove add <repo> <branch> --dry-run`. Check the destination folder, Herd links, certificates and database are available. Schedule a maintenance window and verify backups of local files and the database.
+3. Move one confirmed worktree with `grove move <repo> <branch> <new-folder>`. The move preserves the database record. Verify the Git branch, both Herd link targets, TLS, application URL and live-site selector before changing another worktree. Repoint subdomain links and the selector explicitly if needed.
+4. Database renaming is optional and independent. The database administrator can create a new database and copy the verified backup into it during the window. Check the copy, point the worktree’s `.env` and Git-side `grove-database` record at it, then verify the application reads and writes to the intended database. Keep the old database and backups for rollback.
+5. If verification fails, restore the previous selectors, application settings and database record, and return the folder and its owned Herd links to their recorded locations. Retire an old site or database only once every recorded consumer has moved and its owner approves.
+
 
 ---
 

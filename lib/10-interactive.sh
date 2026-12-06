@@ -64,6 +64,7 @@ interactive_add() {
     warn "No remote branches found - using $DEFAULT_BASE as the base"
   else
     base="$(print -rl -- "${branch_list[@]}" | _fzf_select --prompt="Base branch: " --height=40% --reverse --query="$DEFAULT_BASE")" || return $?
+    [[ -n "$base" ]] || die "No base branch selected"
   fi
   [[ -n "$base" ]] || base="$DEFAULT_BASE"
 
@@ -78,15 +79,16 @@ interactive_add() {
   local branch=""
   while [[ -z "$branch" ]]; do
     print -n "  Branch name: "
-    read -r branch
+    read -r branch || die "Branch name input cancelled"
 
     if [[ -z "$branch" ]]; then
       warn "Branch name required"
       continue
     fi
 
-    # Validate
-    if ! validate_name "$branch" "branch" 2>/dev/null; then
+    # Validate in a subshell: validate_name exits on failure, which would
+    # otherwise end the whole wizard instead of reprompting.
+    if ! ( validate_name "$branch" "branch" ) 2>/dev/null; then
       warn "Invalid branch name"
       branch=""
       continue
@@ -124,6 +126,7 @@ interactive_add() {
 $templates"
 
     template="$(echo "$templates" | _fzf_select --prompt="Template: " --height=40% --reverse)" || return $?
+    [[ -n "$template" ]] || die "No template selected (choose (none) to skip)"
 
     if [[ "$template" != "(none)" && -n "$template" ]]; then
       GROVE_TEMPLATE="$template"
@@ -199,8 +202,8 @@ interactive_dashboard() {
     collect_worktree_statuses "$git_dir"
 
     for wt_entry in "${repo_wts[@]}"; do
-      wt_path="${wt_entry%%|*}"
-      branch="${wt_entry##*|}"
+      wt_path="${wt_entry%%$'\0'*}"
+      branch="${wt_entry#*$'\0'}"
       [[ -d "$wt_path" && "$branch" != "$GROVE_DETACHED_BRANCH" ]] || continue
 
       result="$(calculate_health_score "$wt_path")" || result="F|0|error"
@@ -218,7 +221,7 @@ interactive_dashboard() {
       display_line="$(printf "%-15s │ %-30s │ %s │ %s │ %-6s" \
         "${repo_name:0:15}" "${branch:0:30}" "$grade" "$dirty_icon" "$age")"
 
-      entries+=("${display_line}|${repo_name}|${branch}|${wt_path}")
+      entries+=("${display_line}"$'\0'"${repo_name}"$'\0'"${branch}"$'\0'"${wt_path}")
     done
   done
 
@@ -242,7 +245,6 @@ Actions: [p]ull [s]ync [o]pen [c]ode [r]emove [i]nfo [Enter]=cd"
     --ansi
     --expect='p,s,o,c,r,i,enter'
     --preview-window=hidden
-    --bind='ctrl-r:reload(echo "REFRESH")'
   )
 
   # Only use --height if we have a proper terminal
@@ -257,7 +259,7 @@ Actions: [p]ull [s]ync [o]pen [c]ode [r]emove [i]nfo [Enter]=cd"
   local -a rows=()
   local i
   for (( i = 1; i <= ${#entries}; i++ )); do
-    rows+=("$i"$'\t'"${entries[i]%%|*}")
+    rows+=("$i"$'\t'"${entries[i]%%$'\0'*}")
   done
 
   selection="$(printf '%s\n' "${rows[@]}" | _fzf_select "${fzf_opts[@]}")" || return $?
@@ -277,11 +279,11 @@ Actions: [p]ull [s]ync [o]pen [c]ode [r]emove [i]nfo [Enter]=cd"
   local full_entry="${entries[sel_idx]}"
 
   # Parse the entry: display|repo|branch|path
-  local rest="${full_entry#*|}"
-  local repo="${rest%%|*}"
-  rest="${rest#*|}"
-  local branch="${rest%%|*}"
-  local wt_path="${rest#*|}"
+  local rest="${full_entry#*$'\0'}"
+  local repo="${rest%%$'\0'*}"
+  rest="${rest#*$'\0'}"
+  local branch="${rest%%$'\0'*}"
+  local wt_path="${rest#*$'\0'}"
 
   print -r -- ""
   info "Selected: ${C_CYAN}$repo${C_RESET} / ${C_MAGENTA}$branch${C_RESET}"
