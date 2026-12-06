@@ -470,6 +470,33 @@ run_rm_fns() {
   [ ! -d "$WT_FIXTURE" ]
 }
 
+@test "lock and unlock --path act only on that folder" {
+  setup_cmd_rm_harness
+  local detached="$TEST_TEMP_DIR/wt-detached"
+  git --git-dir="$GIT_DIR_FIXTURE" worktree add -q --detach "$detached" HEAD
+
+  # The branch is checked out elsewhere, so naming another folder is refused.
+  run_rm_fns "RM_PATH='$detached' cmd_lock app feature/login"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"no longer checked out"* ]]
+  ! git --git-dir="$GIT_DIR_FIXTURE" worktree list --porcelain | grep -q '^locked'
+
+  run_rm_fns "RM_PATH='$WT_FIXTURE' cmd_lock app feature/login"
+  [ "$status" -eq 0 ]
+  run_rm_fns "worktree_lock_reason '$GIT_DIR_FIXTURE' '$WT_FIXTURE'"
+  [ "$status" -eq 0 ]
+
+  # A detached worktree is named by its folder alone, and keeps a given reason.
+  run_rm_fns "RM_PATH='$detached' cmd_lock app '' 'Spike'"
+  [ "$status" -eq 0 ]
+  run_rm_fns "worktree_lock_reason '$GIT_DIR_FIXTURE' '$detached' && print -r -- \"reason=\$REPLY\""
+  [ "$output" = "reason=Spike" ]
+  run_rm_fns "RM_PATH='$detached' cmd_unlock_worktree app"
+  [ "$status" -eq 0 ]
+  run_rm_fns "worktree_lock_reason '$GIT_DIR_FIXTURE' '$detached'"
+  [ "$status" -ne 0 ]
+}
+
 @test "bundled removal check reports a locked worktree as blocked, with its reason" {
   setup_cmd_rm_harness
   git --git-dir="$GIT_DIR_FIXTURE" update-ref refs/remotes/origin/feature/login "$(git -C "$WT_FIXTURE" rev-parse HEAD)"
