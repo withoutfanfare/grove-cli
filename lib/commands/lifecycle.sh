@@ -166,6 +166,9 @@ cmd_add() {
       print -r -- "  2. Create worktree from existing remote branch: origin/$branch (tracking, no push)"
     else
       print -r -- "  2. Create new branch '$branch' from '$base'"
+      if [[ "$INTERACTIVE" != true && "$FORCE" != true ]]; then
+        print -r -- "     Creating a new branch non-interactively requires --force. Check the branch name first."
+      fi
       if [[ "${GROVE_SKIP_PUSH:-}" == "true" ]]; then
         print -r -- "  3. Skip the push (GROVE_SKIP_PUSH=true) - branch stays local"
       else

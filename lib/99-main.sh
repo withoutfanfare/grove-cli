@@ -13,6 +13,7 @@ usage() {
   print -r -- "           ${C_DIM}--template=<name>, -t <name>${C_RESET}  Use template"
   print -r -- "           ${C_DIM}--dir <name> (alias --as)${C_RESET}     Custom short folder/URL/DB name"
   print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without creating"
+  print -r -- "           ${C_DIM}--force${C_RESET}                       Required for a new branch outside interactive mode"
   print -r -- "           ${C_DIM}--interactive, -i${C_RESET}             Guided creation wizard"
   print -r -- "  ${C_GREEN}rm${C_RESET}       ${C_DIM}<repo> [branch]${C_RESET}            Remove worktree"
   print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without removing"
