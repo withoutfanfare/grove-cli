@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`grove lock <repo> <branch> [reason]` and `grove unlock <repo> <branch>`** - Mark a worktree you are still working on so nothing removes it by mistake. Uses Git's own worktree lock, so Git, `grove prune`, Codex and other tools respect it too. `grove ls` shows it, and `ls --json` gains `locked` and `lock_reason`. `grove unlock <repo>` with no branch still clears stale `index.lock` files
+- **`grove lock` and `grove unlock` take `--path=<folder>`** - Acts on that exact folder. With a branch, it refuses if the branch is no longer checked out there, so a branch moved to another folder is not locked or unlocked by mistake. Without a branch (pass `''` to give a lock reason), it locks or unlocks a detached worktree
 - **The removal check reports locks** - `wt-removal-check` blocks a locked worktree and names the reason, so agents that check before deleting stop as well
 
 ### Changed

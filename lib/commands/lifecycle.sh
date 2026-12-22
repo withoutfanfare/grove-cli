@@ -166,6 +166,9 @@ cmd_add() {
       print -r -- "  2. Create worktree from existing remote branch: origin/$branch (tracking, no push)"
     else
       print -r -- "  2. Create new branch '$branch' from '$base'"
+      if [[ "$INTERACTIVE" != true && "$FORCE" != true ]]; then
+        print -r -- "     Creating a new branch non-interactively requires --force. Check the branch name first."
+      fi
       if [[ "${GROVE_SKIP_PUSH:-}" == "true" ]]; then
         print -r -- "  3. Skip the push (GROVE_SKIP_PUSH=true) - branch stays local"
       else
@@ -768,14 +771,24 @@ cmd_unlock_worktree() { _set_worktree_lock unlock "$@"; }
 
 _set_worktree_lock() {
   local action="$1" repo="${2:-}" branch="${3:-}" reason="${4:-}"
-  [[ -n "$repo" && -n "$branch" ]] ||
-    error_exit "INVALID_INPUT" "Usage: grove lock <repo> <branch> [reason] | grove unlock <repo> <branch>" 2
+  # --path=<folder> names the exact worktree: a detached one (no branch), or one
+  # whose branch must still be checked out there, so a branch that moved to
+  # another folder is refused rather than acting on that folder.
+  [[ -n "$repo" && ( -n "$branch" || -n "${RM_PATH:-}" ) ]] ||
+    error_exit "INVALID_INPUT" "Usage: grove lock [--path=<folder>] <repo> <branch> [reason] | grove unlock [--path=<folder>] <repo> <branch>" 2
   validate_name "$repo" "repository"
-  validate_name "$branch" "branch"
+  [[ -z "$branch" ]] || validate_name "$branch" "branch"
   local git_dir wt_path locked=false
   git_dir="$(git_dir_for "$repo")"
-  wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
-    error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+  if [[ -n "${RM_PATH:-}" && -z "$branch" ]]; then
+    wt_path="$(resolve_detached_worktree_path "$repo" "$RM_PATH")" ||
+      error_exit "WORKTREE_NOT_FOUND" "no detached worktree registered for '$repo' at '$RM_PATH'" 3
+  else
+    wt_path="$(resolve_worktree_path "$repo" "$branch")" ||
+      error_exit "WORKTREE_NOT_FOUND" "no matching worktree registered for '$repo' branch '$branch'" 3
+    [[ -z "${RM_PATH:-}" || "${wt_path:A}" == "${RM_PATH:A}" ]] ||
+      error_exit "WORKTREE_NOT_FOUND" "'$branch' is no longer checked out at '$RM_PATH' (now at '$wt_path')" 3
+  fi
 
   if worktree_lock_reason "$git_dir" "$wt_path"; then
     locked=true

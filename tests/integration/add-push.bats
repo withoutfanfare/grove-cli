@@ -74,6 +74,8 @@ grove_run() {
   grove_run add testrepo feature/quiet main --dir quiet --dry-run
   [ "$status" -eq 0 ]
   [[ "$output" == *"Push branch to remote and set up tracking"* ]]
+  [[ "$output" == *"requires --force"* ]]
+  [[ "$output" == *"/quiet"* ]]
 }
 
 @test "add: a new branch starts from origin's base when the bare repo's local base is only behind" {

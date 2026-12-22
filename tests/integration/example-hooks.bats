@@ -135,6 +135,15 @@ EOF
   ! find "$TEST_HOME" -type f -name '.env.backup.*' | grep -q .
 }
 
+@test "migrations skip a shared database before invoking PHP" {
+  touch "$HOOK_TEST_DIR/worktree/artisan"
+  printf 'DB_DATABASE=shared\n' > "$HOOK_TEST_DIR/worktree/.env"
+  run env HOME="$TEST_HOME" GROVE_DB_NAME=branch_db GROVE_PATH="$HOOK_TEST_DIR/worktree" \
+    GROVE_PHP_BIN=/usr/bin/false bash "$EXAMPLE_HOOKS/post-add.d/08-run-migrations.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Skipping migrations"* ]]
+}
+
 @test "composer and migrations use the same resolved Herd PHP" {
   local herd_php_dir="$TEST_HOME/Library/Application Support/Herd/bin"
   mkdir -p "$herd_php_dir"
@@ -152,7 +161,7 @@ exit 99
 EOF
   chmod +x "$herd_php_dir/php" "$HOOK_TEST_DIR/bin/composer"
   touch "$HOOK_TEST_DIR/worktree/composer.json" "$HOOK_TEST_DIR/worktree/artisan"
-  printf 'APP_KEY=base64:already-set\n' > "$HOOK_TEST_DIR/worktree/.env"
+  printf 'APP_KEY=base64:already-set\nDB_DATABASE=branch_db\n' > "$HOOK_TEST_DIR/worktree/.env"
 
   run env \
     HOME="$TEST_HOME" \
@@ -167,6 +176,7 @@ EOF
     PATH="$HOOK_TEST_DIR/bin:$GROVE_TEST_BIN:/usr/bin:/bin" \
     HOOK_TEST_DIR="$HOOK_TEST_DIR" \
     GROVE_PATH="$HOOK_TEST_DIR/worktree" \
+    DB_HOST= GROVE_DB_NAME=branch_db \
     bash "$EXAMPLE_HOOKS/post-add.d/08-run-migrations.sh"
   [ "$status" -eq 0 ]
 

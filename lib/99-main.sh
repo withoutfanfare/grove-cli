@@ -13,12 +13,14 @@ usage() {
   print -r -- "           ${C_DIM}--template=<name>, -t <name>${C_RESET}  Use template"
   print -r -- "           ${C_DIM}--dir <name> (alias --as)${C_RESET}     Custom short folder/URL/DB name"
   print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without creating"
+  print -r -- "           ${C_DIM}--force${C_RESET}                       Required for a new branch outside interactive mode"
   print -r -- "           ${C_DIM}--interactive, -i${C_RESET}             Guided creation wizard"
   print -r -- "  ${C_GREEN}rm${C_RESET}       ${C_DIM}<repo> [branch]${C_RESET}            Remove worktree"
   print -r -- "           ${C_DIM}--dry-run${C_RESET}                     Preview without removing"
   print -r -- "  ${C_GREEN}move${C_RESET}     ${C_DIM}<repo> <branch> <new-name>${C_RESET}  Rename/move worktree"
   print -r -- "  ${C_GREEN}lock${C_RESET}     ${C_DIM}<repo> <branch> [reason]${C_RESET}   Lock a worktree so nothing removes it"
   print -r -- "  ${C_GREEN}unlock${C_RESET}   ${C_DIM}<repo> <branch>${C_RESET}            Unlock it again"
+  print -r -- "           ${C_DIM}--path=<folder>${C_RESET}               Only that folder; '' as branch for a detached one"
   print -r -- "  ${C_GREEN}ls${C_RESET}       ${C_DIM}<repo>${C_RESET}                     List worktrees"
   print -r -- "  ${C_GREEN}repos${C_RESET}                               List all repositories"
   print -r -- "  ${C_GREEN}register${C_RESET} ${C_DIM}<path>${C_RESET}                     Register an existing Git repository"
@@ -97,7 +99,7 @@ usage() {
   print -r -- "  ${C_YELLOW}-t, --template${C_RESET}       Apply template when creating worktree"
   print -r -- "  ${C_YELLOW}--allow-protected${C_RESET}    Allow removing a protected branch's worktree, nothing else (with rm)"
   print -r -- "  ${C_YELLOW}--delete-branch${C_RESET}      Delete branch when removing worktree"
-  print -r -- "  ${C_YELLOW}--path=<path>${C_RESET}        Remove a detached worktree by its folder (with rm)"
+  print -r -- "  ${C_YELLOW}--path=<path>${C_RESET}        Name the worktree by its folder (rm, lock, unlock)"
   print -r -- "  ${C_YELLOW}--keep-ignored${C_RESET}       Archive ignored files before removing a worktree"
   print -r -- "  ${C_YELLOW}--drop-db${C_RESET}            Drop database when removing worktree"
   print -r -- "  ${C_YELLOW}--no-backup${C_RESET}          Skip database backup when removing worktree"
@@ -405,7 +407,7 @@ main() {
     doctor)       cmd_doctor "$@" ;;
     cleanup-herd) cmd_cleanup_herd "$@" ;;
     lock)         cmd_lock "$@" ;;
-    unlock)       if (( $# >= 2 )); then cmd_unlock_worktree "$@"; else cmd_unlock "$@"; fi ;;
+    unlock)       if (( $# >= 2 )) || [[ -n "$RM_PATH" ]]; then cmd_unlock_worktree "$@"; else cmd_unlock "$@"; fi ;;
     fresh)        cmd_fresh "$@" ;;
     migrate)      cmd_migrate "$@" ;;
     restructure)  cmd_restructure "$@" ;;
